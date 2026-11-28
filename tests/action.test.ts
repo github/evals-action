@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock('@actions/core', () => ({
   getInput: (key: string) => mocks.inputs[key] ?? '',
+  info: vi.fn(),
   setSecret: mocks.setSecret, setFailed: mocks.setFailed, warning: mocks.warning, setOutput: mocks.setOutput,
   summary: { addRaw: (value: string) => { mocks.summaryRaw(value); return { write: mocks.summaryWrite }; } },
 }));
@@ -70,7 +71,7 @@ beforeEach(async () => {
   mocks.revision = 'a'.repeat(40);
   mocks.inputs = { command: 'run', 'working-directory': '.', suite: 'smoke' };
   mocks.downloadReports = {};
-  mocks.fetch.mockImplementation(async () => Response.json({ artifacts: [] }));
+  mocks.fetch.mockReset().mockImplementation(async () => Response.json({ artifacts: [] }));
   vi.stubGlobal('fetch', mocks.fetch);
   mocks.result = { outcome: 'failed', completeness: 'complete', category: 'none', code: 'native-verdict-failed', executed: 1, passed: 0, failed: 1 };
   mocks.lintResult = { outcome: 'validated', completeness: 'unknown', category: 'none', code: 'native-lint-validated', executed: 0 };
@@ -325,10 +326,9 @@ it('downloads and posts a digest-bound report without acquiring or executing Val
   expect(mocks.fetch).not.toHaveBeenCalled();
 });
 
-it.each(['push', 'workflow_dispatch', 'workflow_run'] as const)('publishes verified report evidence to the summary on %s without PR APIs', async (eventName) => {
+it.each(['push', 'workflow_dispatch'] as const)('publishes verified report evidence to the summary on %s without PR APIs', async (eventName) => {
   discovery({ 123: importedReport() });
   vi.stubEnv('GITHUB_EVENT_NAME', eventName);
-  if (eventName === 'workflow_run') vi.stubEnv('GITHUB_SHA', 'f'.repeat(40));
   await writeFile(join(root, 'event.json'), '{}');
 
   await runAction();
@@ -479,21 +479,110 @@ it('rejects invalid checkout identity and report-token on execution commands', a
   expect(mocks.post).not.toHaveBeenCalled();
 });
 
-it('executes a caller-selected workflow_run checkout and reports its actual revision', async () => {
+const workflow = '.github/workflows/ci.yml', head = 'd'.repeat(40), base = 'e'.repeat(40), merge = 'c'.repeat(40);
+const source = { workflow, runId: 456, attempt: 2, head, pullNumber: 3, trustedWorkflowSha: 'b'.repeat(40) };
+async function workflowRun(change: Record<string, unknown> = {}, changePull: Record<string, unknown> = {},
+  mergeParents = [base, head], event = 'pull_request', headBranch = 'candidate') {
   vi.stubEnv('GITHUB_EVENT_NAME', 'workflow_run');
-  await writeFile(join(root, 'event.json'), '{}');
-  mocks.revision = 'c'.repeat(40);
+  vi.stubEnv('GITHUB_SHA', source.trustedWorkflowSha);
+  vi.stubEnv('GITHUB_WORKFLOW_REF', 'o/r/.github/workflows/evaluate.yml@refs/heads/main');
+  mocks.inputs['github-token'] = 'test-token';
+  mocks.inputs['source-workflow'] = workflow;
+  const repository = { full_name: 'o/r', default_branch: 'main' };
+  const run = { id: 456, run_attempt: 2, head_sha: head, workflow_id: 17, path: workflow, head_branch: headBranch,
+    event, status: 'completed', conclusion: 'success', repository, head_repository: repository,
+    pull_requests: [{ number: 3, head: { sha: head }, base: { sha: base } }] };
+  await writeFile(join(root, 'event.json'), JSON.stringify({ action: 'completed', repository, workflow_run: run }));
+  mocks.fetch.mockResolvedValueOnce(Response.json({ ...run, ...change }))
+    .mockResolvedValueOnce(Response.json({ number: 3, state: 'open', merge_commit_sha: merge,
+      head: { repo: repository, sha: head }, base: { repo: repository, sha: base }, ...changePull }))
+    .mockResolvedValueOnce(Response.json({ sha: merge, parents: mergeParents.map((sha) => ({ sha })) }));
+  mocks.revision = merge;
+}
+
+it('executes the verified PR merge checkout and records both workflow and source identities', async () => {
+  await workflowRun();
   await runAction();
   expect(mocks.nativeCommands).toHaveBeenCalledOnce();
-  expect((await uploadedReports())[0]?.revision).toBe('c'.repeat(40));
-  expect(mocks.summaryRaw).toHaveBeenCalledWith(expect.stringContaining('c'.repeat(40)));
+  expect((await uploadedReports())[0]).toMatchObject({ revision: merge, source });
+  expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
+    'https://api.github.com/repos/o/r/actions/runs/456', 'https://api.github.com/repos/o/r/pulls/3',
+    `https://api.github.com/repos/o/r/git/commits/${merge}` ]);
+  expect(mocks.summaryRaw).toHaveBeenCalledWith(expect.stringContaining(source.trustedWorkflowSha));
+  expect(mocks.post).not.toHaveBeenCalled();
+});
+
+it.each(['main', 'topic'])('admits a push source only on the default branch (%s)', async (branch) => {
+  await workflowRun({}, {}, [], 'push', branch);
+  mocks.revision = head;
+  await runAction();
+  expect(mocks.nativeCommands.mock.calls.length).toBe(branch === 'main' ? 1 : 0);
+  expect(mocks.fetch).toHaveBeenCalledTimes(1);
+});
+
+it('rejects a comment-only token on explicit workflow_run execution before API reads', async () => {
+  await workflowRun();
+  mocks.inputs['report-token'] = 'test-report-token';
+  await runAction();
+  expect(mocks.fetch).not.toHaveBeenCalled();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('report-token-only-valid-for-all-or-report'));
+});
+
+it.each([
+  ['different workflow', { path: '.github/workflows/other.yml' }, {}],
+  ['different repository', { head_repository: { full_name: 'fork/r' } }, {}],
+  ['different run', { id: 999 }, {}], ['newer attempt', { run_attempt: 3 }, {}],
+  ['failed attempt', { conclusion: 'failure' }, {}], ['no PR association', { pull_requests: [] }, {}],
+  ['different PR', {}, { number: 1 }], ['changed head', {}, { head: { sha: base, repo: { full_name: 'o/r' } } }],
+] as const)('rejects %s before acquiring or executing Vally', async (_label, run, pr) => {
+  await workflowRun(run, pr);
+  await runAction();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('workflow-run-source-mismatch'));
+  expect(mocks.acquire).not.toHaveBeenCalled();
+  expect(mocks.nativeCommands).not.toHaveBeenCalled();
+});
+
+it('rejects a stale test merge even when the API returns a merge SHA', async () => {
+  await workflowRun({}, {}, [base, base]);
+  await runAction();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('workflow-run-source-mismatch'));
+  expect(mocks.acquire).not.toHaveBeenCalled();
+});
+
+it('requires a trusted default-branch receiving workflow', async () => {
+  await workflowRun();
+  vi.stubEnv('GITHUB_WORKFLOW_REF', 'o/r/.github/workflows/evaluate.yml@refs/heads/topic');
+  await runAction();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('workflow-run-source-mismatch'));
+  expect(mocks.fetch).not.toHaveBeenCalled();
+  expect(mocks.acquire).not.toHaveBeenCalled();
+});
+
+it.each(['pull_request', 'push', 'workflow_dispatch', 'workflow_run'])('rejects an unbound %s checkout', async (name) => {
+  if (name === 'workflow_run') await workflowRun();
+  else vi.stubEnv('GITHUB_EVENT_NAME', name);
+  mocks.revision = head;
+  await runAction();
+  expect(mocks.acquire).not.toHaveBeenCalled();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('checkout-revision-changed'));
+  expect((await uploadedReports())[0]?.revision).toBe('unknown');
+});
+
+it.each([
+  ['matching provenance', merge, source, true], ['wrong revision', head, source, false],
+  ['wrong attempt', merge, { ...source, attempt: 1 }, false], ['no source', merge, undefined, false],
+] as const)('imports workflow_run evidence only with %s', async (_label, revision, identity, ok) => {
+  discovery({ 123: importedReport({ revision, ...(identity && { source: identity }) }) });
+  await workflowRun();
+  await runAction();
+  expect(mocks.setFailed.mock.calls.length).toBe(ok ? 0 : 1);
+  expect(mocks.setOutput.mock.calls).toContainEqual(['outcome', ok ? 'passed' : 'error']);
   expect(mocks.post).not.toHaveBeenCalled();
 });
 
 it('can summarize an early execution error whose checkout revision is unknown', async () => {
-  vi.stubEnv('GITHUB_EVENT_NAME', 'workflow_run');
-  await writeFile(join(root, 'event.json'), '{}');
   discovery({ 123: importedReport({ revision: 'unknown', outcome: 'error' }) });
+  await workflowRun();
   await runAction();
   expect(mocks.setFailed).not.toHaveBeenCalled();
   expect(mocks.setOutput).toHaveBeenCalledWith('outcome', 'error');
@@ -529,17 +618,14 @@ it('reports an unknown-revision run error without combining lint or baseline evi
 });
 
 it('rejects a passing report with an unknown checkout revision', async () => {
-  vi.stubEnv('GITHUB_EVENT_NAME', 'workflow_run');
-  await writeFile(join(root, 'event.json'), '{}');
   discovery({ 123: importedReport({ revision: 'unknown' }) });
+  await workflowRun();
   await runAction();
   expect(mocks.setFailed).toHaveBeenCalled();
   expect(mocks.setOutput).not.toHaveBeenCalledWith('outcome', 'passed');
 });
 
 it('refuses to execute if the selected checkout changes during acquisition', async () => {
-  vi.stubEnv('GITHUB_EVENT_NAME', 'workflow_run');
-  await writeFile(join(root, 'event.json'), '{}');
   mocks.acquire.mockImplementationOnce(() => { mocks.revision = 'b'.repeat(40); });
   await runAction();
   expect(mocks.nativeCommands).not.toHaveBeenCalled();

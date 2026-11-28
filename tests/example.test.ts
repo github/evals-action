@@ -46,17 +46,18 @@ describe('documentation content contracts', () => {
     const source = [...readme.matchAll(/```yaml\n([\s\S]*?)```/g)].map((match) => match[1]!)
       .find((yaml) => yaml.includes('name: Evals after CI'))!;
     const workflow = parse(source) as {
-      on: { workflow_run: { workflows: string[]; types: string[]; branches: string[] } };
+      on: { workflow_run: { workflows: string[]; types: string[] } };
       permissions: Record<string, string>;
-      jobs: Record<string, { if: string; steps: Array<{ uses: string; with: Record<string, unknown> }> }>;
+      jobs: Record<string, { if: string; environment: string; steps: Array<{ uses: string; with: Record<string, unknown> }> }>;
     };
-    expect(workflow.on.workflow_run).toEqual({ workflows: ['CI'], types: ['completed'], branches: ['main'] });
-    expect(workflow.permissions).toEqual({ contents: 'read' });
-    expect(workflow.jobs.lint!.if).toContain("github.event.workflow_run.event == 'push'");
+    expect(workflow.on.workflow_run).toEqual({ workflows: ['CI'], types: ['completed'] });
+    expect(workflow.permissions).toEqual({ contents: 'read', actions: 'read', 'pull-requests': 'read' });
+    expect(workflow.jobs.lint!.environment).toBe('reviewed-evals');
+    expect(workflow.jobs.lint!.if).toContain("github.event.workflow_run.event == 'pull_request'");
     expect(workflow.jobs.lint!.if).toContain('github.event.workflow_run.head_repository.full_name == github.repository');
     expect(workflow.jobs.lint!.steps).toEqual([
-      { uses: 'actions/checkout@v7', with: { ref: '${{ github.event.workflow_run.head_sha }}', 'persist-credentials': false } },
-      { uses: 'github/evals-action@v0', with: { command: 'lint', 'working-directory': 'evals' } },
+      { uses: 'actions/checkout@v7', with: { ref: 'refs/pull/${{ github.event.workflow_run.pull_requests[0].number }}/merge', 'persist-credentials': false } },
+      { uses: 'github/evals-action@v0', with: { command: 'lint', 'source-workflow': '.github/workflows/ci.yml', 'working-directory': 'evals' } },
     ]);
   });
 

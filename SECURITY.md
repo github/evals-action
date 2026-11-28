@@ -28,10 +28,13 @@ load executable plugins, including during lint; lint does not run subjects or
 judges, but it is not a sandbox. Native run may execute project setup, providers,
 executors and graders. Fork `pull_request` jobs and `pull_request_target` are excluded.
 
-The caller selects the checkout; its HEAD is recorded before acquisition and
-checked again before execution, not compared to `GITHUB_SHA`. For `workflow_run`,
-the caller must authenticate source run and revision provenance when needed;
-artifacts alone do not establish it.
+Before acquisition the Action binds HEAD to `GITHUB_SHA` for ordinary supported
+events. A default-branch `workflow_run` instead checks the configured source
+workflow, same-repository run and successful attempt against the GitHub API.
+For PR sources it requires a single open same-repository PR and verifies the
+candidate merge and both parents; for default-branch pushes it requires the
+source head. HEAD is checked again before execution. Report import independently
+verifies the expected identity; artifacts alone cannot establish provenance.
 Workflow preparation can still intentionally change files in that checkout;
 the reported Git revision is not a claim that all working files are unchanged.
 The default `all` step, or an explicit `run` step, is the team's execution

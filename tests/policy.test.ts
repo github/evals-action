@@ -8,9 +8,11 @@ const directories: string[] = [];
 afterEach(async () => { for (const path of directories.splice(0)) await rm(path, { recursive: true, force: true }); });
 
 describe('trust and inert operations', () => {
-  it('rejects pull_request_target and accepts caller-configured events', () => {
-    expect(() => eventEligibility('pull_request_target', {}, 'o/r')).toThrow();
-    for (const name of ['push', 'workflow_dispatch', 'workflow_run', 'schedule', 'issue_comment']) {
+  it('limits execution to supported events', () => {
+    for (const name of ['pull_request_target', 'schedule', 'issue_comment']) {
+      expect(eventEligibility(name, {}, 'o/r')).toBe('unsupported');
+    }
+    for (const name of ['push', 'workflow_dispatch', 'workflow_run']) {
       expect(eventEligibility(name, {}, 'o/r')).toBe('eligible');
     }
   });

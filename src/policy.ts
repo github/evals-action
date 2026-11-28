@@ -6,8 +6,7 @@ export function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-export function eventEligibility(eventName: string, payload: unknown, repository: string): 'eligible' | 'fork' {
-  if (eventName === 'pull_request_target') throw new Error('pull_request_target is not supported.');
+export function eventEligibility(eventName: string, payload: unknown, repository: string): 'eligible' | 'fork' | 'unsupported' {
   if (eventName === 'pull_request') {
     const event = object(payload);
     const pull = object(event.pull_request);
@@ -18,7 +17,7 @@ export function eventEligibility(eventName: string, payload: unknown, repository
     }
     return head.full_name === repository && head.fork === false ? 'eligible' : 'fork';
   }
-  return 'eligible';
+  return ['push', 'workflow_dispatch', 'workflow_run'].includes(eventName) ? 'eligible' : 'unsupported';
 }
 
 export function checkoutRevision(actual: string): string {

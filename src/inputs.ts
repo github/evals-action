@@ -10,6 +10,7 @@ export interface Inputs {
   vallyVersion: string;
   overrides: { model?: string; runs?: number; workers?: number; timeout?: number; maxRetries?: number };
   reportId: string;
+  sourceWorkflow?: string;
   sourceArtifactId?: number;
   sourceArtifactDigest?: string;
   lintArtifactId?: number;
@@ -67,6 +68,10 @@ export function parseInputs(read: InputReader): Inputs {
   if (command === 'all' && reportId.replace(/-(?:lint|run)$/, '').length > 59) {
     throw new Error('report-id prefix must be at most 59 characters for all mode.');
   }
+  const sourceWorkflow = text('source-workflow');
+  if (sourceWorkflow && !/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(sourceWorkflow)) {
+    throw new Error('Input source-workflow must be a literal workflow file path.');
+  }
   const sourceArtifactId = integer('source-artifact-id', 1);
   const sourceArtifactDigest = text('source-artifact-digest');
   const lintArtifactId = integer('lint-artifact-id', 1);
@@ -123,7 +128,7 @@ export function parseInputs(read: InputReader): Inputs {
   }
   return {
     command, workingDirectory, ...(suite ? { suite } : {}), evalPaths, tags, vallyVersion, overrides,
-    reportId, ...(sourceArtifactId !== undefined ? { sourceArtifactId } : {}),
+    reportId, ...(sourceWorkflow ? { sourceWorkflow } : {}), ...(sourceArtifactId !== undefined ? { sourceArtifactId } : {}),
     ...(sourceArtifactDigest ? { sourceArtifactDigest } : {}),
     ...(lintArtifactId !== undefined ? { lintArtifactId, lintArtifactDigest } : {}),
     ...(baselineReportId ? { baselineReportId } : {}),

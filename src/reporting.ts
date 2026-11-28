@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { WorkflowRunSource } from './workflow-run.js';
+
 export type Count =
   | { kind: 'exact'; value: number; unit: string }
   | { kind: 'bounded'; minimum: number; maximum: number; unit: string; reason: string }
@@ -47,6 +50,7 @@ export interface Report {
   outcome: 'error' | 'not-run' | 'planned' | 'validated' | 'passed' | 'failed' | 'cancelled';
   completeness: 'complete' | 'partial' | 'unknown';
   revision: string;
+  source?: WorkflowRunSource;
   category: 'configuration' | 'execution' | 'evidence' | 'dependency' | 'policy' | 'none';
   code: string;
   executed?: number;
@@ -64,7 +68,8 @@ export interface ReportExpectation {
   repository: string;
   workflowRunId: number;
   workflowRunAttempt: number;
-  revision?: string;
+  revision: string;
+  source?: WorkflowRunSource;
 }
 
 export function escapeMarkdown(value: string): string {
@@ -539,6 +544,10 @@ export function renderRunDiagnostics(report: Report): string {
     `| Command | ${escapeMarkdown(report.command)} |\n` +
     `| Plan completeness | ${report.completeness} |\n` +
     `| Revision | ${escapeMarkdown(report.revision)} |\n` +
+    (report.source ? `| Trusted workflow revision | ${report.source.trustedWorkflowSha} |\n` +
+      `| Source workflow | ${escapeMarkdown(report.source.workflow)} (run ${report.source.runId}, attempt ${report.source.attempt}) |\n` +
+      `| Source head | ${report.source.head} |\n` +
+      (report.source.pullNumber ? `| Source PR | #${report.source.pullNumber} |\n` : '') : '') +
     `| Category | ${report.category} |\n` +
     `| Diagnostic | ${escapeMarkdown(report.code)} |\n` +
     `| Executed | ${report.executed ?? 'unknown'} |\n` +
@@ -567,6 +576,7 @@ export function structuredReport(report: Report): string {
     ...(report.suite ? { suite: report.suite } : {}),
     command: report.command, outcome: report.outcome, completeness: report.completeness,
     revision: report.revision, category: report.category, code: report.code,
+    ...(report.source && { source: report.source }),
     ...(report.executed !== undefined ? { executed: report.executed } : {}),
     ...(report.passed !== undefined ? { passed: report.passed } : {}),
     ...(report.failed !== undefined ? { failed: report.failed } : {}),
@@ -662,7 +672,7 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
   const allowed = new Set([
     'schemaVersion', 'reportId', 'repository', 'workflowRunId', 'workflowRunAttempt', 'sourceJob', 'selection',
     'command', 'outcome', 'completeness', 'revision', 'category', 'code', 'executed', 'passed', 'failed',
-    'turns', 'durationMs', 'tokens', 'engine', 'nativeRunId', 'groups', 'suite',
+    'turns', 'durationMs', 'tokens', 'engine', 'nativeRunId', 'groups', 'suite', 'source',
   ]);
   if (Object.keys(raw).some((key) => !allowed.has(key))) throw new Error('Structured report contains unsupported fields.');
   if (raw.schemaVersion !== 2) throw new Error('Unsupported Evals Action structured report version.');
@@ -674,7 +684,9 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
   if (!(typeof expected.reportId === 'string' ? reportId === expected.reportId : expected.reportId.includes(reportId)) ||
       repository !== expected.repository ||
       workflowRunId !== expected.workflowRunId || workflowRunAttempt !== expected.workflowRunAttempt ||
-      (expected.revision !== undefined && revision !== expected.revision)) {
+      (revision !== 'unknown' && revision !== expected.revision) ||
+      (!(revision === 'unknown' && raw.outcome === 'error' && raw.source === undefined) &&
+        !isDeepStrictEqual(raw.source, expected.source))) {
     throw new Error('Structured report identity does not match the current workflow.');
   }
   const command = string(raw.command, 'command');
@@ -826,6 +838,7 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
     selection: string(raw.selection, 'selection', /^[a-f0-9]{64}$/),
     ...(suite ? { suite } : {}),
     command, outcome, completeness, revision, category,
+    ...(raw.source !== undefined && expected.source && { source: expected.source }),
     code: string(raw.code, 'code', /^[a-z0-9-]+$/),
     ...(executed !== undefined ? { executed } : {}), ...(passed !== undefined ? { passed } : {}),
     ...(failed !== undefined ? { failed } : {}),

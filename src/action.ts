@@ -12,6 +12,7 @@ import { githubClient, ReportingError, takeReportToken, takeSecretInput } from '
 import { assertReportEvidence, postReport } from './reporter.js';
 import { acquireEngine, resolveRelease, sha256 } from './tooling.js';
 import { discoverReportArtifacts, reportArtifactName, type ReportArtifact } from './artifacts.js';
+import { verifyWorkflowRun, type WorkflowRunSource } from './workflow-run.js';
 
 const execute = promisify(execFile);
 type Evidence = { report: Report; artifactId: number };
@@ -43,6 +44,7 @@ export async function runAction(): Promise<void> {
     if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Only Linux x64 runners are supported.');
     const payload: unknown = JSON.parse(await readFile(requiredEnv('GITHUB_EVENT_PATH'), 'utf8'));
     const eligibility = eventEligibility(requiredEnv('GITHUB_EVENT_NAME'), payload, requiredEnv('GITHUB_REPOSITORY'));
+    if (eligibility === 'unsupported') throw new NativeError('unsupported-workflow-event', 'policy');
     if (eligibility === 'fork') {
       core.warning('Fork pull requests are excluded. No evaluator, installer, or commenter was started.');
       Object.assign(report, { outcome: 'not-run', category: 'policy', code: 'fork-execution-excluded', executed: 0 });
@@ -68,6 +70,16 @@ export async function runAction(): Promise<void> {
     }
     inputs = parseInputs((name) => core.getInput(name, { trimWhitespace: false }));
     report.reportId = inputs.reportId;
+    let revision = checkoutRevision(requiredEnv('GITHUB_SHA'));
+    if (!allMode && !reportMode && reportToken) throw new NativeError('report-token-only-valid-for-all-or-report', 'configuration');
+    if (process.env.GITHUB_EVENT_NAME === 'workflow_run') {
+      if (!inputs.sourceWorkflow) throw new NativeError('source-workflow-required', 'configuration');
+      const verified = await verifyWorkflowRun(githubClient(githubToken || reportToken, requiredEnv('RUNNER_TEMP')),
+        payload, report.repository, inputs.sourceWorkflow, requiredEnv('GITHUB_WORKFLOW_REF'), requiredEnv('GITHUB_WORKFLOW_SHA'));
+      report.source = verified.source;
+      revision = verified.revision;
+      core.info('workflow_run results are published to the job summary and artifacts, not to PR comments.');
+    } else if (inputs.sourceWorkflow) throw new NativeError('source-workflow-requires-workflow-run', 'configuration');
     if (reportMode) {
       if (copilotToken || inputs.credentialEnv.length || inputs.suite || inputs.evalPaths.length || inputs.tags.length ||
           Object.keys(inputs.overrides).length || inputs.uploadTranscripts || inputs.workingDirectory) {
@@ -93,19 +105,21 @@ export async function runAction(): Promise<void> {
           core.warning('No run artifact was found for this attempt. Reporting lint only; this is not an evaluation pass.');
         } else throw new NativeError('report-artifacts-not-found', 'evidence');
       }
-      const imported = await readReportArtifact(primary.id, primary.digest, primary.reportId, primary.command);
+      const readEvidence = (id: number, digest: string, name: string | readonly string[], command?: 'run' | 'lint') =>
+        readReportArtifact(id, digest, name, revision, report.source, command);
+      const imported = await readEvidence(primary.id, primary.digest, primary.reportId, primary.command);
       if (imported.revision === 'unknown') {
         core.warning('The checkout revision is unknown; lint and baseline evidence cannot be combined with this report.');
       } else if (inputs.lintArtifactId !== undefined && primary.command !== 'lint') {
         if (!inputs.lintArtifactDigest) throw new NativeError('lint-artifact-identity-required', 'configuration');
         companion = {
-          report: await readReportArtifact(inputs.lintArtifactId, inputs.lintArtifactDigest,
+          report: await readEvidence(inputs.lintArtifactId, inputs.lintArtifactDigest,
             [inputs.reportId, reportPrefix(inputs.reportId), `${reportPrefix(inputs.reportId)}-lint`], 'lint'),
           artifactId: inputs.lintArtifactId,
         };
       } else if (discoveredLint) {
         companion = {
-          report: await readReportArtifact(discoveredLint.id, discoveredLint.digest, discoveredLint.reportId, 'lint'),
+          report: await readEvidence(discoveredLint.id, discoveredLint.digest, discoveredLint.reportId, 'lint'),
           artifactId: discoveredLint.id,
         };
       }
@@ -115,7 +129,7 @@ export async function runAction(): Promise<void> {
             ? [inputs.baselineReportId, reportPrefix(inputs.baselineReportId), `${reportPrefix(inputs.baselineReportId)}-run`]
             : [`${reportPrefix(inputs.reportId)}-baseline`, `${reportPrefix(inputs.reportId)}-baseline-run`];
           baseline = {
-            report: await readReportArtifact(inputs.baselineArtifactId, inputs.baselineArtifactDigest, expectedBaselineId, 'run'),
+            report: await readEvidence(inputs.baselineArtifactId, inputs.baselineArtifactDigest, expectedBaselineId, 'run'),
             artifactId: inputs.baselineArtifactId,
           };
         } else if (inputs.baselineReportId) {
@@ -125,7 +139,7 @@ export async function runAction(): Promise<void> {
           }, false);
           if (!discoveredBaseline.run) throw new NativeError('report-artifacts-not-found', 'evidence');
           baseline = {
-            report: await readReportArtifact(discoveredBaseline.run.id, discoveredBaseline.run.digest, discoveredBaseline.run.reportId, 'run'),
+            report: await readEvidence(discoveredBaseline.run.id, discoveredBaseline.run.digest, discoveredBaseline.run.reportId, 'run'),
             artifactId: discoveredBaseline.run.id,
           };
         }
@@ -143,12 +157,12 @@ export async function runAction(): Promise<void> {
       return;
     }
 
-    if (!allMode && reportToken) throw new NativeError('report-token-only-valid-for-all-or-report', 'configuration');
     if (inputs.command === 'lint' && (inputs.suite || inputs.evalPaths.length || inputs.tags.length)) {
       core.warning('Lint scans all evals under working-directory. Suite, eval-paths and tags selectors are ignored for lint.');
     }
     const cwd = await projectDirectory(requiredEnv('GITHUB_WORKSPACE'), inputs.workingDirectory);
-    report.revision = await readCheckoutRevision(cwd);
+    await verifyCheckout(cwd, revision);
+    report.revision = revision;
     nativeDirectory = await mkdtemp(join(requiredEnv('RUNNER_TEMP'), 'evals-native-'));
     const home = join(nativeDirectory, 'home');
     await mkdir(home, { mode: 0o700 });
@@ -336,7 +350,8 @@ async function uploadReport(report: Report, retentionDays: number): Promise<{ id
 }
 
 async function readReportArtifact(
-  artifactId: number, digest: string, reportId: string | readonly string[], command?: 'lint' | 'run',
+  artifactId: number, digest: string, reportId: string | readonly string[], revision: string,
+  source: WorkflowRunSource | undefined, command?: 'lint' | 'run',
 ): Promise<Report> {
   const directory = await mkdtemp(join(requiredEnv('RUNNER_TEMP'), 'evals-report-download-'));
   try {
@@ -347,7 +362,7 @@ async function readReportArtifact(
     const path = await containedFile(directory, 'report.json', 1024 * 1024);
     const report = parseStructuredReport(await readFile(path, 'utf8'), {
       reportId, repository: requiredEnv('GITHUB_REPOSITORY'), workflowRunId: positiveEnv('GITHUB_RUN_ID'),
-      workflowRunAttempt: positiveEnv('GITHUB_RUN_ATTEMPT'),
+      workflowRunAttempt: positiveEnv('GITHUB_RUN_ATTEMPT'), revision, ...(source && { source }),
     });
     if (command !== undefined && report.command !== command) throw new NativeError('source-artifact-command-mismatch', 'evidence');
     return report;
