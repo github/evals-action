@@ -486,7 +486,7 @@ const source = {
 };
 async function workflowRun(change: Record<string, unknown> = {}, changePull: Record<string, unknown> = {},
   mergeParents = [base, head], event = 'pull_request', headBranch = 'candidate', sourceWorkflow = workflow,
-  sourceBase = base, baseTip = base, pendingMergeability = false) {
+  sourceBase = base, baseTip = base, pendingMergeability = 0) {
   vi.stubEnv('GITHUB_EVENT_NAME', 'workflow_run');
   vi.stubEnv('GITHUB_SHA', source.trustedWorkflowSha);
   vi.stubEnv('GITHUB_WORKFLOW_REF', 'o/r/.github/workflows/evaluate.yml@refs/heads/main');
@@ -501,7 +501,9 @@ async function workflowRun(change: Record<string, unknown> = {}, changePull: Rec
     head: { repo: repository, sha: head, ref: 'candidate' },
     base: { repo: repository, sha: sourceBase, ref: 'main' }, ...changePull };
   mocks.fetch.mockResolvedValueOnce(Response.json({ ...run, ...change }));
-  if (pendingMergeability) mocks.fetch.mockResolvedValueOnce(Response.json({ ...pull, mergeable: null }));
+  for (let pending = 0; pending < pendingMergeability; pending++) {
+    mocks.fetch.mockResolvedValueOnce(Response.json({ ...pull, mergeable: null }));
+  }
   mocks.fetch.mockResolvedValueOnce(Response.json(pull))
     .mockResolvedValueOnce(Response.json({ name: 'main', commit: { sha: baseTip } }))
     .mockResolvedValueOnce(Response.json({ sha: merge, parents: mergeParents.map((sha) => ({ sha })) }));
@@ -530,7 +532,7 @@ it.each(['main', 'topic'])('admits a push source only on the default branch (%s)
 });
 
 it('waits once for GitHub PR mergeability to finish', async () => {
-  await workflowRun({}, {}, [base, head], 'pull_request', 'candidate', workflow, base, base, true);
+  await workflowRun({}, {}, [base, head], 'pull_request', 'candidate', workflow, base, base, 1);
   await runAction();
   expect(mocks.nativeCommands).toHaveBeenCalledOnce();
   expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
@@ -538,6 +540,19 @@ it('waits once for GitHub PR mergeability to finish', async () => {
     'https://api.github.com/repos/o/r/pulls/3', 'https://api.github.com/repos/o/r/branches/main',
     `https://api.github.com/repos/o/r/git/commits/${merge}` ]);
 });
+
+it('fails closed when GitHub PR mergeability remains pending after bounded retries', async () => {
+  await workflowRun({}, {}, [base, head], 'pull_request', 'candidate', workflow, base, base, 6);
+  await runAction();
+  expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
+    'https://api.github.com/repos/o/r/actions/runs/456',
+    ...Array(6).fill('https://api.github.com/repos/o/r/pulls/3'),
+  ]);
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('workflow-run-mergeability-pending'));
+  expect(mocks.acquire).not.toHaveBeenCalled();
+  expect(mocks.nativeCommands).not.toHaveBeenCalled();
+  expect((await uploadedReports())[0]).toMatchObject({ revision: 'unknown', outcome: 'error' });
+}, 10_000);
 
 it('accepts a source base SHA that differs from the current target branch tip', async () => {
   const mergeBase = 'f'.repeat(40);
