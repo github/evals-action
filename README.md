@@ -158,9 +158,10 @@ jobs:
 ```
 
 The Action checks the triggering run and its latest successful attempt against
-GitHub, verifies the open PR's head and base, and requires the checkout to be
-the current test merge of those exact parents. Missing or ambiguous PR
-associations and stale merges fail closed. For a successful default-branch
+GitHub, verifies the open PR's head and target branch, and requires the checkout
+to be the current test merge of the PR head and independently fetched target
+branch tip. GitHub's pending mergeability calculation is retried briefly;
+missing or ambiguous PR associations and stale merges fail closed. For a successful default-branch
 push from the configured workflow, check out `github.event.workflow_run.head_sha`
 instead. Use the same `source-workflow` for a separate `report` job; it verifies
 the source independently, without a candidate checkout or PR-write permission.

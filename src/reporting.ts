@@ -547,7 +547,8 @@ export function renderRunDiagnostics(report: Report): string {
     (report.source ? `| Trusted workflow revision | ${report.source.trustedWorkflowSha} |\n` +
       `| Source workflow | ${escapeMarkdown(report.source.workflow)} (run ${report.source.runId}, attempt ${report.source.attempt}) |\n` +
       `| Source head | ${report.source.head} |\n` +
-      (report.source.pullNumber ? `| Source PR | #${report.source.pullNumber} |\n` : '') : '') +
+      (report.source.pullNumber ? `| Source PR | #${report.source.pullNumber} |\n` : '') +
+      (report.source.baseRef && report.source.base ? `| Verified base | ${escapeMarkdown(report.source.baseRef)} at ${report.source.base} |\n` : '') : '') +
     `| Category | ${report.category} |\n` +
     `| Diagnostic | ${escapeMarkdown(report.code)} |\n` +
     `| Executed | ${report.executed ?? 'unknown'} |\n` +

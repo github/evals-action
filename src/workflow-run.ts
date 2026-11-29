@@ -8,6 +8,8 @@ export interface WorkflowRunSource {
   attempt: number;
   head: string;
   pullNumber?: number;
+  baseRef?: string;
+  base?: string;
   trustedWorkflowSha: string;
 }
 
@@ -28,7 +30,22 @@ function sha(value: unknown): string {
 function linkedPull(value: unknown) {
   requireSource(Array.isArray(value) && value.length === 1);
   const pull = object(value[0]);
-  return { number: id(pull.number), head: sha(object(pull.head).sha), base: sha(object(pull.base).sha) };
+  const baseRef = object(pull.base).ref;
+  requireSource(typeof baseRef === 'string' && baseRef.length > 0);
+  return { number: id(pull.number), head: sha(object(pull.head).sha), baseRef };
+}
+
+async function mergeablePull(client: GitHubClient, repo: string, number: number, head: string, baseRef: string) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const pull = object(await client.request('GET', `/repos/${repo}/pulls/${number}`));
+    const prHead = object(pull.head), base = object(pull.base);
+    requireSource(pull.number === number && pull.state === 'open' && prHead.sha === head &&
+      base.ref === baseRef && object(prHead.repo).full_name === repo && object(base.repo).full_name === repo);
+    if (pull.mergeable === true) return pull;
+    if (pull.mergeable !== null) requireSource(false);
+    if (attempt < 5) await new Promise((resolve) => setTimeout(resolve, 1_000));
+  }
+  throw new NativeError('workflow-run-mergeability-pending', 'policy');
 }
 
 export async function verifyWorkflowRun(client: GitHubClient, payload: unknown, repo: string,
@@ -54,15 +71,17 @@ export async function verifyWorkflowRun(client: GitHubClient, payload: unknown, 
   }
   requireSource(run.event === 'pull_request');
   const snapshot = linkedPull(trigger.pull_requests), association = linkedPull(run.pull_requests);
-  requireSource(snapshot.number === association.number && snapshot.base === association.base &&
+  requireSource(snapshot.number === association.number && snapshot.baseRef === association.baseRef &&
     snapshot.head === head && association.head === head);
-  const pull = object(await client.request('GET', `/repos/${repo}/pulls/${snapshot.number}`));
-  const prHead = object(pull.head), base = object(pull.base);
-  requireSource(pull.number === snapshot.number && pull.state === 'open' && prHead.sha === head &&
-    base.sha === snapshot.base && object(prHead.repo).full_name === repo && object(base.repo).full_name === repo);
+  const pull = await mergeablePull(client, repo, snapshot.number, head, snapshot.baseRef);
+  const base = object(pull.base);
+  const baseBranch = object(await client.request('GET', `/repos/${repo}/branches/${encodeURIComponent(snapshot.baseRef)}`));
+  const baseSha = sha(object(baseBranch.commit).sha);
+  requireSource(baseBranch.name === snapshot.baseRef);
   const revision = sha(pull.merge_commit_sha);
   const merge = object(await client.request('GET', `/repos/${repo}/git/commits/${revision}`));
   requireSource(merge.sha === revision && Array.isArray(merge.parents) && merge.parents.length === 2 &&
-    object(merge.parents[0]).sha === snapshot.base && object(merge.parents[1]).sha === head);
-  return { source: { ...source, pullNumber: snapshot.number }, revision };
+    object(merge.parents[0]).sha === baseSha && object(merge.parents[1]).sha === head);
+  requireSource(base.ref === snapshot.baseRef);
+  return { source: { ...source, pullNumber: snapshot.number, baseRef: snapshot.baseRef, base: baseSha }, revision };
 }

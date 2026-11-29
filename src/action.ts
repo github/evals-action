@@ -68,7 +68,7 @@ export async function runAction(): Promise<void> {
       }
       pullNumber = number;
     }
-    inputs = parseInputs((name) => core.getInput(name, { trimWhitespace: false }));
+    inputs = parseInputs((name) => core.getInput(name, { trimWhitespace: name !== 'source-workflow' }));
     report.reportId = inputs.reportId;
     let revision = checkoutRevision(requiredEnv('GITHUB_SHA'));
     if (!allMode && !reportMode && reportToken) throw new NativeError('report-token-only-valid-for-all-or-report', 'configuration');

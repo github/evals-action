@@ -480,22 +480,30 @@ it('rejects invalid checkout identity and report-token on execution commands', a
 });
 
 const workflow = '.github/workflows/ci.yml', head = 'd'.repeat(40), base = 'e'.repeat(40), merge = 'c'.repeat(40);
-const source = { workflow, runId: 456, attempt: 2, head, pullNumber: 3, trustedWorkflowSha: 'b'.repeat(40) };
+const source = {
+  workflow, runId: 456, attempt: 2, head, pullNumber: 3, baseRef: 'main', base,
+  trustedWorkflowSha: 'b'.repeat(40),
+};
 async function workflowRun(change: Record<string, unknown> = {}, changePull: Record<string, unknown> = {},
-  mergeParents = [base, head], event = 'pull_request', headBranch = 'candidate') {
+  mergeParents = [base, head], event = 'pull_request', headBranch = 'candidate', sourceWorkflow = workflow,
+  sourceBase = base, baseTip = base, pendingMergeability = false) {
   vi.stubEnv('GITHUB_EVENT_NAME', 'workflow_run');
   vi.stubEnv('GITHUB_SHA', source.trustedWorkflowSha);
   vi.stubEnv('GITHUB_WORKFLOW_REF', 'o/r/.github/workflows/evaluate.yml@refs/heads/main');
   mocks.inputs['github-token'] = 'test-token';
-  mocks.inputs['source-workflow'] = workflow;
+  mocks.inputs['source-workflow'] = sourceWorkflow;
   const repository = { full_name: 'o/r', default_branch: 'main' };
-  const run = { id: 456, run_attempt: 2, head_sha: head, workflow_id: 17, path: workflow, head_branch: headBranch,
+  const run = { id: 456, run_attempt: 2, head_sha: head, workflow_id: 17, path: sourceWorkflow, head_branch: headBranch,
     event, status: 'completed', conclusion: 'success', repository, head_repository: repository,
-    pull_requests: [{ number: 3, head: { sha: head }, base: { sha: base } }] };
+    pull_requests: [{ number: 3, head: { sha: head, ref: 'candidate' }, base: { sha: sourceBase, ref: 'main' } }] };
   await writeFile(join(root, 'event.json'), JSON.stringify({ action: 'completed', repository, workflow_run: run }));
-  mocks.fetch.mockResolvedValueOnce(Response.json({ ...run, ...change }))
-    .mockResolvedValueOnce(Response.json({ number: 3, state: 'open', merge_commit_sha: merge,
-      head: { repo: repository, sha: head }, base: { repo: repository, sha: base }, ...changePull }))
+  const pull = { number: 3, state: 'open', mergeable: true, merge_commit_sha: merge,
+    head: { repo: repository, sha: head, ref: 'candidate' },
+    base: { repo: repository, sha: sourceBase, ref: 'main' }, ...changePull };
+  mocks.fetch.mockResolvedValueOnce(Response.json({ ...run, ...change }));
+  if (pendingMergeability) mocks.fetch.mockResolvedValueOnce(Response.json({ ...pull, mergeable: null }));
+  mocks.fetch.mockResolvedValueOnce(Response.json(pull))
+    .mockResolvedValueOnce(Response.json({ name: 'main', commit: { sha: baseTip } }))
     .mockResolvedValueOnce(Response.json({ sha: merge, parents: mergeParents.map((sha) => ({ sha })) }));
   mocks.revision = merge;
 }
@@ -507,6 +515,7 @@ it('executes the verified PR merge checkout and records both workflow and source
   expect((await uploadedReports())[0]).toMatchObject({ revision: merge, source });
   expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
     'https://api.github.com/repos/o/r/actions/runs/456', 'https://api.github.com/repos/o/r/pulls/3',
+    'https://api.github.com/repos/o/r/branches/main',
     `https://api.github.com/repos/o/r/git/commits/${merge}` ]);
   expect(mocks.summaryRaw).toHaveBeenCalledWith(expect.stringContaining(source.trustedWorkflowSha));
   expect(mocks.post).not.toHaveBeenCalled();
@@ -518,6 +527,39 @@ it.each(['main', 'topic'])('admits a push source only on the default branch (%s)
   await runAction();
   expect(mocks.nativeCommands.mock.calls.length).toBe(branch === 'main' ? 1 : 0);
   expect(mocks.fetch).toHaveBeenCalledTimes(1);
+});
+
+it('waits once for GitHub PR mergeability to finish', async () => {
+  await workflowRun({}, {}, [base, head], 'pull_request', 'candidate', workflow, base, base, true);
+  await runAction();
+  expect(mocks.nativeCommands).toHaveBeenCalledOnce();
+  expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
+    'https://api.github.com/repos/o/r/actions/runs/456', 'https://api.github.com/repos/o/r/pulls/3',
+    'https://api.github.com/repos/o/r/pulls/3', 'https://api.github.com/repos/o/r/branches/main',
+    `https://api.github.com/repos/o/r/git/commits/${merge}` ]);
+});
+
+it('accepts a source base SHA that differs from the current target branch tip', async () => {
+  const mergeBase = 'f'.repeat(40);
+  await workflowRun({}, {}, [base, head], 'pull_request', 'candidate', workflow, mergeBase, base);
+  await runAction();
+  expect(mocks.nativeCommands).toHaveBeenCalledOnce();
+  expect((await uploadedReports())[0]?.source).toMatchObject({ baseRef: 'main', base });
+});
+
+it('rejects a test merge that uses a stale target branch tip', async () => {
+  const mergeBase = 'f'.repeat(40);
+  await workflowRun({}, {}, [mergeBase, head], 'pull_request', 'candidate', workflow, mergeBase, base);
+  await runAction();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('workflow-run-source-mismatch'));
+  expect(mocks.acquire).not.toHaveBeenCalled();
+});
+
+it('accepts source workflow filenames containing spaces and Unicode', async () => {
+  const filename = '.github/workflows/CI checks Évals.yml';
+  await workflowRun({}, {}, [base, head], 'pull_request', 'candidate', filename);
+  await runAction();
+  expect(mocks.nativeCommands).toHaveBeenCalledOnce();
 });
 
 it('rejects a comment-only token on explicit workflow_run execution before API reads', async () => {

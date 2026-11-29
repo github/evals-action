@@ -68,8 +68,8 @@ export function parseInputs(read: InputReader): Inputs {
   if (command === 'all' && reportId.replace(/-(?:lint|run)$/, '').length > 59) {
     throw new Error('report-id prefix must be at most 59 characters for all mode.');
   }
-  const sourceWorkflow = text('source-workflow');
-  if (sourceWorkflow && !/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(sourceWorkflow)) {
+  const sourceWorkflow = raw('source-workflow');
+  if (sourceWorkflow && !/^\.github\/workflows\/[^/\\]+\.ya?ml$/u.test(sourceWorkflow)) {
     throw new Error('Input source-workflow must be a literal workflow file path.');
   }
   const sourceArtifactId = integer('source-artifact-id', 1);
