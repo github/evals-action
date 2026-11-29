@@ -164,7 +164,9 @@ branch tip. GitHub's pending mergeability calculation is retried briefly;
 missing or ambiguous PR associations and stale merges fail closed. For a successful default-branch
 push from the configured workflow, check out `github.event.workflow_run.head_sha`
 instead. Use the same `source-workflow` for a separate `report` job; it verifies
-the source independently, without a candidate checkout or PR-write permission.
+the source run and recorded merge parents without requiring the PR or target
+branch to remain at the same live merge state, and needs no candidate checkout
+or PR-write permission.
 Results appear in the job summary and artifacts, not a PR comment.
 
 Review the candidate before approving the job. Lint can load project code;
@@ -374,7 +376,7 @@ explicit lint rejects execution overrides.
 | `eval-paths` | Newline-separated literal paths for all/run. Spaces are preserved. No shell expansion. |
 | `tags` | Newline-separated native filters for all/run, e.g. `cost=free` or `flaky!=yes`. |
 | `github-token` | Defaults to `${{ github.token }}`. Used for model auth and PR reporting in all; artifact discovery and PR commenting in report; not forwarded in explicit lint/run. Discovery requires `actions: read`. |
-| `source-workflow` | Required only for `workflow_run`, including `report`: the literal source workflow path, e.g. `.github/workflows/ci.yml`. Provenance checks use `github-token` and require `actions: read`, plus `pull-requests: read` and `contents: read` for PR merge verification. |
+| `source-workflow` | Required only for `workflow_run`, including `report`: the literal source workflow path, e.g. `.github/workflows/ci.yml`. Provenance checks use `github-token` and require `actions: read`; PR execution also needs `pull-requests: read` and `contents: read`, while PR report verification needs `contents: read` to validate recorded merge parents. |
 | `copilot-token` | Optional explicit model token. Overrides automatic model auth in all; supports workflow-token auth in explicit run. |
 | `credential-env` | Advanced evaluator credential variable names, one per line, for BYOK/custom providers. Supplying these disables automatic model-token injection in all. Never put values here. Cannot list `COPILOT_GITHUB_TOKEN` with `copilot-token`. |
 | `report-token` | Optional bot/App comment token override for all/report. Discovery uses `github-token`, falling back to this token if absent. Human/PAT reporters are refused. Not valid on explicit lint/run. |
@@ -514,7 +516,9 @@ repository/run/attempt identity, and accepts only a bounded
 `report.json`. A companion must be successful lint from the same run/revision,
 but it can originate in a separate lint job. On events other than `pull_request`,
 report mode writes the verified report to the job summary without calling
-comment APIs. A PR-sourced `workflow_run` still reads the PR to verify provenance.
+comment APIs. PR-sourced execution verifies the live PR and target tip; report
+mode verifies the source run and recorded merge parents without depending on
+current PR state.
 
 ## Example skill and eval
 

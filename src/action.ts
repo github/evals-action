@@ -12,7 +12,7 @@ import { githubClient, ReportingError, takeReportToken, takeSecretInput } from '
 import { assertReportEvidence, postReport } from './reporter.js';
 import { acquireEngine, resolveRelease, sha256 } from './tooling.js';
 import { discoverReportArtifacts, reportArtifactName, type ReportArtifact } from './artifacts.js';
-import { verifyWorkflowRun, type WorkflowRunSource } from './workflow-run.js';
+import { verifyRecordedRevision, verifyWorkflowRun, type WorkflowRunSource } from './workflow-run.js';
 
 const execute = promisify(execFile);
 type Evidence = { report: Report; artifactId: number };
@@ -68,14 +68,17 @@ export async function runAction(): Promise<void> {
       }
       pullNumber = number;
     }
-    inputs = parseInputs((name) => core.getInput(name, { trimWhitespace: name !== 'source-workflow' }));
+    inputs = parseInputs((name) => core.getInput(name, { trimWhitespace: false }));
     report.reportId = inputs.reportId;
     let revision = checkoutRevision(requiredEnv('GITHUB_SHA'));
     if (!allMode && !reportMode && reportToken) throw new NativeError('report-token-only-valid-for-all-or-report', 'configuration');
     if (process.env.GITHUB_EVENT_NAME === 'workflow_run') {
       if (!inputs.sourceWorkflow) throw new NativeError('source-workflow-required', 'configuration');
-      const verified = await verifyWorkflowRun(githubClient(githubToken || reportToken, requiredEnv('RUNNER_TEMP')),
-        payload, report.repository, inputs.sourceWorkflow, requiredEnv('GITHUB_WORKFLOW_REF'), requiredEnv('GITHUB_WORKFLOW_SHA'));
+      const verified = await verifyWorkflowRun(
+        githubClient(githubToken || reportToken, requiredEnv('RUNNER_TEMP')), payload, report.repository,
+        inputs.sourceWorkflow, requiredEnv('GITHUB_WORKFLOW_REF'), requiredEnv('GITHUB_WORKFLOW_SHA'),
+        reportMode ? 'report' : 'execute',
+      );
       report.source = verified.source;
       revision = verified.revision;
       core.info('workflow_run results are published to the job summary and artifacts, not to PR comments.');
@@ -105,8 +108,16 @@ export async function runAction(): Promise<void> {
           core.warning('No run artifact was found for this attempt. Reporting lint only; this is not an evaluation pass.');
         } else throw new NativeError('report-artifacts-not-found', 'evidence');
       }
-      const readEvidence = (id: number, digest: string, name: string | readonly string[], command?: 'run' | 'lint') =>
-        readReportArtifact(id, digest, name, revision, report.source, command);
+      const reportClient = process.env.GITHUB_EVENT_NAME === 'workflow_run'
+        ? githubClient(githubToken || reportToken, requiredEnv('RUNNER_TEMP'))
+        : undefined;
+      const readEvidence = async (id: number, digest: string, name: string | readonly string[], command?: 'run' | 'lint') => {
+        const evidence = await readReportArtifact(id, digest, name, revision, report.source, command);
+        if (reportClient) {
+          await verifyRecordedRevision(reportClient, requiredEnv('GITHUB_REPOSITORY'), evidence.revision, evidence.source);
+        }
+        return evidence;
+      };
       const imported = await readEvidence(primary.id, primary.digest, primary.reportId, primary.command);
       if (imported.revision === 'unknown') {
         core.warning('The checkout revision is unknown; lint and baseline evidence cannot be combined with this report.');

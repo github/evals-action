@@ -9,7 +9,7 @@ inputs:
     description: Automatic job token for Copilot and PR commenting in all mode, or artifact discovery and PR commenting in report mode. Discovery requires actions read. The all job token has combined permissions; use separate commands for isolation.
     default: ${{ github.token }}
   source-workflow:
-    description: Required only on workflow_run. Exact source workflow path on GitHub (such as .github/workflows/ci.yml). Verification requires actions read and, for PR sources, pull-requests read and contents read.
+    description: Required only on workflow_run. Exact source workflow path on GitHub (such as .github/workflows/ci.yml). Verification requires actions read; PR execution also needs pull-requests and contents read, while PR report mode needs contents read to verify recorded merge parents.
   working-directory:
     description: Project directory relative to checkout. Required for all/lint/run; omitted for report.
   suite:

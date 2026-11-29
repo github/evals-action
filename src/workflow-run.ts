@@ -49,12 +49,18 @@ async function mergeablePull(client: GitHubClient, repo: string, number: number,
 }
 
 export async function verifyWorkflowRun(client: GitHubClient, payload: unknown, repo: string,
-  workflow: string, workflowRef: string, trustedSha: string): Promise<{ source: WorkflowRunSource; revision: string }> {
+  workflow: string, workflowRef: string, trustedSha: string,
+  mode: 'execute' | 'report' = 'execute'): Promise<{ source: WorkflowRunSource; revision: string }> {
   const event = object(payload), repository = object(event.repository), trigger = object(event.workflow_run);
   const branch = repository.default_branch;
+  const workflowRefPrefix = `${repo}/.github/workflows/`;
+  const workflowRefSuffix = `@refs/heads/${branch}`;
+  const receivingWorkflow = workflowRef.startsWith(workflowRefPrefix) && workflowRef.endsWith(workflowRefSuffix)
+    ? workflowRef.slice(workflowRefPrefix.length, workflowRef.length - workflowRefSuffix.length)
+    : '';
   requireSource(event.action === 'completed' && repository.full_name === repo &&
-    typeof branch === 'string' && branch && workflowRef.startsWith(`${repo}/.github/workflows/`) &&
-    workflowRef.slice(workflowRef.indexOf('@')) === `@refs/heads/${branch}`);
+    typeof branch === 'string' && branch && receivingWorkflow.length > 0 &&
+    !receivingWorkflow.includes('/') && !receivingWorkflow.includes('\\'));
   const runId = id(trigger.id), attempt = id(trigger.run_attempt), head = sha(trigger.head_sha);
   const source: WorkflowRunSource = { workflow, runId, attempt, head, trustedWorkflowSha: sha(trustedSha) };
   // Read the latest attempt, not an old successful attempt superseded by a rerun.
@@ -73,6 +79,12 @@ export async function verifyWorkflowRun(client: GitHubClient, payload: unknown, 
   const snapshot = linkedPull(trigger.pull_requests), association = linkedPull(run.pull_requests);
   requireSource(snapshot.number === association.number && snapshot.baseRef === association.baseRef &&
     snapshot.head === head && association.head === head);
+  if (mode === 'report') {
+    return {
+      source: { ...source, pullNumber: snapshot.number, baseRef: snapshot.baseRef },
+      revision: 'unknown',
+    };
+  }
   const pull = await mergeablePull(client, repo, snapshot.number, head, snapshot.baseRef);
   const base = object(pull.base);
   const baseBranch = object(await client.request('GET', `/repos/${repo}/branches/${encodeURIComponent(snapshot.baseRef)}`));
@@ -84,4 +96,21 @@ export async function verifyWorkflowRun(client: GitHubClient, payload: unknown, 
     object(merge.parents[0]).sha === baseSha && object(merge.parents[1]).sha === head);
   requireSource(base.ref === snapshot.baseRef);
   return { source: { ...source, pullNumber: snapshot.number, baseRef: snapshot.baseRef, base: baseSha }, revision };
+}
+
+export async function verifyRecordedRevision(
+  client: GitHubClient, repo: string, revision: string, source: WorkflowRunSource | undefined,
+): Promise<void> {
+  if (revision === 'unknown') return;
+  requireSource(source !== undefined);
+  const head = sha(source.head);
+  if (source.pullNumber === undefined) {
+    requireSource(revision === head);
+    return;
+  }
+  const base = sha(source.base);
+  const commitSha = sha(revision);
+  const merge = object(await client.request('GET', `/repos/${repo}/git/commits/${commitSha}`));
+  requireSource(merge.sha === commitSha && Array.isArray(merge.parents) && merge.parents.length === 2 &&
+    object(merge.parents[0]).sha === base && object(merge.parents[1]).sha === head);
 }

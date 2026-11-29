@@ -635,6 +635,31 @@ function positive(value: unknown, name: string): number {
   return result;
 }
 
+function workflowRunSource(value: unknown): WorkflowRunSource {
+  const raw = record(value);
+  const allowed = new Set(['workflow', 'runId', 'attempt', 'head', 'pullNumber', 'baseRef', 'base', 'trustedWorkflowSha']);
+  if (Object.keys(raw).some((key) => !allowed.has(key))) throw new Error('Invalid structured report source.');
+  const source: WorkflowRunSource = {
+    workflow: string(raw.workflow, 'source.workflow', /^\.github\/workflows\/[^/\\]+\.ya?ml$/u),
+    runId: positive(raw.runId, 'source.runId'),
+    attempt: positive(raw.attempt, 'source.attempt'),
+    head: string(raw.head, 'source.head', /^[a-f0-9]{40}$/),
+    trustedWorkflowSha: string(raw.trustedWorkflowSha, 'source.trustedWorkflowSha', /^[a-f0-9]{40}$/),
+  };
+  const pullNumber = raw.pullNumber === undefined ? undefined : positive(raw.pullNumber, 'source.pullNumber');
+  const baseRef = raw.baseRef === undefined ? undefined : string(raw.baseRef, 'source.baseRef');
+  const base = raw.base === undefined ? undefined : string(raw.base, 'source.base', /^[a-f0-9]{40}$/);
+  if ((pullNumber !== undefined) !== (baseRef !== undefined) || (pullNumber !== undefined) !== (base !== undefined)) {
+    throw new Error('Invalid structured report source.');
+  }
+  if (pullNumber !== undefined && baseRef !== undefined && base !== undefined) {
+    source.pullNumber = pullNumber;
+    source.baseRef = baseRef;
+    source.base = base;
+  }
+  return source;
+}
+
 function unitScore(value: unknown, name: string): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
     throw new Error(`Invalid structured report ${name}.`);
@@ -682,12 +707,19 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
   const workflowRunId = positive(raw.workflowRunId, 'workflowRunId');
   const workflowRunAttempt = positive(raw.workflowRunAttempt, 'workflowRunAttempt');
   const revision = string(raw.revision, 'revision', /^(?:[a-f0-9]{40}|unknown)$/);
+  const source = raw.source === undefined ? undefined : workflowRunSource(raw.source);
+  const missingSourceForEarlyError = revision === 'unknown' && raw.outcome === 'error' && source === undefined;
+  const sourceMatches = source === undefined
+    ? expected.source === undefined
+    : expected.source !== undefined &&
+      (source.pullNumber !== undefined) === (expected.source.pullNumber !== undefined) &&
+      Object.entries(expected.source).every(([key, value]) =>
+        isDeepStrictEqual(source[key as keyof WorkflowRunSource], value));
   if (!(typeof expected.reportId === 'string' ? reportId === expected.reportId : expected.reportId.includes(reportId)) ||
       repository !== expected.repository ||
       workflowRunId !== expected.workflowRunId || workflowRunAttempt !== expected.workflowRunAttempt ||
-      (revision !== 'unknown' && revision !== expected.revision) ||
-      (!(revision === 'unknown' && raw.outcome === 'error' && raw.source === undefined) &&
-        !isDeepStrictEqual(raw.source, expected.source))) {
+      (expected.revision !== 'unknown' && revision !== 'unknown' && revision !== expected.revision) ||
+      (!missingSourceForEarlyError && !sourceMatches)) {
     throw new Error('Structured report identity does not match the current workflow.');
   }
   const command = string(raw.command, 'command');
@@ -839,7 +871,7 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
     selection: string(raw.selection, 'selection', /^[a-f0-9]{64}$/),
     ...(suite ? { suite } : {}),
     command, outcome, completeness, revision, category,
-    ...(raw.source !== undefined && expected.source && { source: expected.source }),
+    ...(source && { source }),
     code: string(raw.code, 'code', /^[a-z0-9-]+$/),
     ...(executed !== undefined ? { executed } : {}), ...(passed !== undefined ? { passed } : {}),
     ...(failed !== undefined ? { failed } : {}),
