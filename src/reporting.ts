@@ -867,6 +867,10 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
   } else if (outcome === 'passed' || outcome === 'failed' || outcome === 'not-run') {
     throw new Error('Terminal native outcomes require group evidence.');
   }
+  if (revision === 'unknown' && (engine !== undefined || raw.nativeRunId !== undefined ||
+      (groups?.length ?? 0) > 0 || [executed, passed, failed].some((value) => value !== undefined && value > 0))) {
+    throw new Error('Native evidence requires a checkout revision.');
+  }
   return {
     schemaVersion: 2, reportId, repository, workflowRunId, workflowRunAttempt,
     sourceJob: string(raw.sourceJob, 'sourceJob', /^[A-Za-z0-9_.-]+$/),

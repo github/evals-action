@@ -118,6 +118,17 @@ function importedLint(revision = 'a'.repeat(40)): Report {
   delete lint.groups;
   return lint;
 }
+function earlyErrorReport(overrides: Partial<Report> = {}): Report {
+  const report = importedReport({
+    revision: 'unknown', outcome: 'error', completeness: 'unknown',
+    category: 'policy', code: 'checkout-revision-changed', ...overrides,
+  });
+  delete report.executed;
+  delete report.passed;
+  delete report.failed;
+  delete report.groups;
+  return report;
+}
 async function uploadedReports(): Promise<Report[]> {
   const directories = (await readdir(root)).filter((name) => name.startsWith('evals-report-'));
   return Promise.all(directories.map(async (directory) =>
@@ -969,12 +980,41 @@ it.each([
 });
 
 it('can summarize an early execution error whose checkout revision is unknown', async () => {
-  discovery({ 123: importedReport({ revision: 'unknown', outcome: 'error' }) });
+  discovery({ 123: earlyErrorReport() });
   await workflowRun();
   await runAction();
   expect(mocks.setFailed).not.toHaveBeenCalled();
   expect(mocks.setOutput).toHaveBeenCalledWith('outcome', 'error');
   expect(mocks.summaryRaw).toHaveBeenCalledWith(expect.stringContaining('unknown'));
+  expect(mocks.setOutput).not.toHaveBeenCalledWith('executed', expect.anything());
+});
+
+it.each(['pull_request', 'workflow_run'].flatMap((event) =>
+  ['discovered', 'explicit'].map((artifact) => ({ event, artifact })),
+))('rejects unbound native results in a $event $artifact error artifact', async ({ event, artifact }) => {
+  const report = importedReport({
+    revision: 'unknown', outcome: 'error', completeness: 'partial',
+    category: 'execution', code: 'native-command-failed',
+    ...(event === 'workflow_run' ? { source } : {}),
+  });
+  if (artifact === 'discovered') discovery({ 123: report });
+  else explicitReport(report);
+  if (event === 'workflow_run') await workflowRun();
+
+  await runAction();
+
+  expect(mocks.setFailed).toHaveBeenCalledOnce();
+  expect(mocks.setOutput).toHaveBeenCalledWith('outcome', 'error');
+  expect(mocks.setOutput).not.toHaveBeenCalledWith('executed', 1);
+  expect(mocks.setOutput).not.toHaveBeenCalledWith('passed', 1);
+  expect(mocks.download).toHaveBeenCalledOnce();
+  expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
+    ...(event === 'workflow_run' ? ['https://api.github.com/repos/o/r/actions/runs/456/attempts/2'] : []),
+    ...(artifact === 'discovered' ? ['https://api.github.com/repos/o/r/actions/runs/100/artifacts?per_page=100&page=1'] : []),
+  ]);
+  expect(mocks.post).not.toHaveBeenCalled();
+  expect(mocks.acquire).not.toHaveBeenCalled();
+  expect(mocks.nativeCommands).not.toHaveBeenCalled();
 });
 
 it('preserves an early all-mode error without attempting a revision-bound PR comment', async () => {
@@ -990,7 +1030,7 @@ it('preserves an early all-mode error without attempting a revision-bound PR com
 
 it('reports an unknown-revision run error without combining lint or baseline evidence', async () => {
   discovery({
-    123: importedReport({ revision: 'unknown', outcome: 'error', code: 'invalid-input-or-context' }),
+    123: earlyErrorReport({ code: 'invalid-input-or-context' }),
     124: importedLint(),
   });
   mocks.inputs['baseline-report-id'] = 'evals-baseline';
@@ -1006,14 +1046,7 @@ it('reports an unknown-revision run error without combining lint or baseline evi
 });
 
 it.each(['discovered', 'explicit'])('preserves a candidate alongside an unknown-revision %s baseline error', async (mode) => {
-  const baseline = importedReport({
-    reportId: 'evals-baseline', revision: 'unknown', outcome: 'error',
-    completeness: 'unknown', category: 'policy', code: 'checkout-revision-changed',
-  });
-  delete baseline.executed;
-  delete baseline.passed;
-  delete baseline.failed;
-  delete baseline.groups;
+  const baseline = earlyErrorReport({ reportId: 'evals-baseline' });
   discovery({ 123: importedReport(), 126: baseline });
   mocks.inputs['baseline-report-id'] = 'evals-baseline';
   if (mode === 'explicit') {

@@ -318,6 +318,9 @@ only the lint ID/digest pair to override lint while discovering run evidence.
 Overrides still undergo digest and repository/run/attempt checks; combined
 reports must also agree on checkout revision.
 Artifacts uploaded by older Action versions require explicit IDs/digests.
+An unknown checkout revision can preserve a pre-execution error, but cannot
+carry native groups, engine/run identity, or nonzero execution/verdict counts.
+Partial native results still require a known, verified checkout revision.
 
 ### Baseline vs. Candidate PR comparison
 

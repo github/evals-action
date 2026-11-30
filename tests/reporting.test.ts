@@ -210,6 +210,19 @@ describe('minimal presentation projections', () => {
       expect(() => parseStructuredReport(artifact({ revision: 'unknown' }), expectation({ revision: 'unknown' })))
         .toThrow(/requires a checkout revision/);
     });
+    it.each([
+      ['executed results', { executed: 1, passed: 1, failed: 0, groups: passed().groups }],
+      ['engine identity', { engine: { version: '0.19.0', sha256: 'd'.repeat(64) } }],
+      ['native run identity', { nativeRunId: 'synthetic-run' }],
+      ['zero-trial groups', { executed: 0, groups: [{
+        identity: 'c'.repeat(64), passed: false, trials: 0, stimuliRun: 0, stimuliTotal: 1, skipped: 1,
+      }] }],
+    ])('requires a checkout revision for %s even in an error report', (_name, evidence) => {
+      const error = { ...earlyError, ...evidence };
+      expect(parseStructuredReport(artifact(error), expectation())).toMatchObject(evidence);
+      expect(() => parseStructuredReport(artifact({ ...error, revision: 'unknown' }), expectation()))
+        .toThrow(/Native evidence requires a checkout revision/);
+    });
     it('claims a verified base only for a known merge revision', () => {
       const withoutBase: WorkflowRunSource = { ...source };
       delete withoutBase.base;
