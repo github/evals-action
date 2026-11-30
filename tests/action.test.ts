@@ -511,7 +511,7 @@ const testMerge = (parents: string[], change: Record<string, unknown> = {}) => R
 async function workflowRun(change: Record<string, unknown> = {}, changePull: Record<string, unknown> = {},
   mergeParents = [base, head], event = 'pull_request', headBranch = 'candidate', sourceWorkflow = workflow,
   sourceBase = base, baseTip = base, pendingMergeability = 0, reportOnly = mocks.inputs.command === 'report',
-  changeMerge: Record<string, unknown> = {}) {
+  changeMerge: Record<string, unknown> = {}, pushWorkflow = 'on:\n  push:\n    branches: [main]\n') {
   vi.stubEnv('GITHUB_EVENT_NAME', 'workflow_run');
   vi.stubEnv('GITHUB_SHA', source.trustedWorkflowSha);
   vi.stubEnv('GITHUB_WORKFLOW_REF', 'o/r/.github/workflows/evaluate.yml@refs/heads/main');
@@ -526,6 +526,11 @@ async function workflowRun(change: Record<string, unknown> = {}, changePull: Rec
     head: { repo: repository, sha: head, ref: 'candidate' },
     base: { repo: repository, sha: sourceBase, ref: 'main' }, ...changePull };
   mocks.fetch.mockResolvedValueOnce(Response.json({ ...run, ...change }));
+  if (event === 'push') {
+    mocks.fetch.mockResolvedValueOnce(Response.json({
+      encoding: 'base64', content: Buffer.from(pushWorkflow).toString('base64'),
+    }));
+  }
   if (reportOnly) {
     if (mocks.inputs['source-artifact-id'] === undefined) {
       const artifacts = Object.entries(mocks.downloadReports).map(([artifactId, text]) => {
@@ -546,10 +551,12 @@ async function workflowRun(change: Record<string, unknown> = {}, changePull: Rec
       mocks.fetch.mockResolvedValueOnce(Response.json({ ...pull, mergeable: null }));
     }
     mocks.fetch.mockResolvedValueOnce(Response.json(pull))
-      .mockResolvedValueOnce(Response.json({ name: 'main', commit: { sha: baseTip } }))
-      .mockResolvedValueOnce(testMerge(mergeParents, changeMerge));
+      .mockResolvedValueOnce(Response.json({ name: 'main', commit: { sha: baseTip } }));
+    if (sourceBase !== baseTip) mocks.fetch.mockResolvedValueOnce(Response.json({ status: 'ahead' }));
+    mocks.fetch.mockResolvedValueOnce(testMerge(mergeParents, changeMerge));
   }
   mocks.revision = merge;
+  return { run, pull };
 }
 function explicitReport(report = importedReport({ revision: merge, source })): void {
   mocks.downloadReport = structuredReport(report);
@@ -579,7 +586,34 @@ it.each(['main', 'topic'])('admits a push source only on the default branch (%s)
   mocks.revision = head;
   await runAction();
   expect(mocks.nativeCommands.mock.calls.length).toBe(branch === 'main' ? 1 : 0);
-  expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  expect(mocks.fetch).toHaveBeenCalledTimes(branch === 'main' ? 2 : 1);
+});
+
+it.each([
+  ['unfiltered shorthand', 'on: push', false],
+  ['unfiltered list', 'on: [push, pull_request]', false],
+  ['unfiltered mapping', 'on:\n  push:', false],
+  ['empty branch filter', 'on:\n  push:\n    branches: []', false],
+  ['tag-only filter', 'on:\n  push:\n    tags: [main]', false],
+  ['branch and tag filters', 'on:\n  push:\n    branches: [main]\n    tags: [main]', false],
+  ['branch and ignored-tag filters', 'on:\n  push:\n    branches: [main]\n    tags-ignore: [ignored]', false],
+  ['ignored-branch filter', 'on:\n  push:\n    branches-ignore: [ignored]', true],
+  ['aliased branch filter', 'on:\n  pull_request:\n    branches: &branches [main]\n  push:\n    branches: *branches', true],
+] as const)('authenticates branch-only push provenance with %s', async (_label, text, allowed) => {
+  await workflowRun({}, {}, [], 'push', 'main', workflow, base, base, 0, false, {}, text);
+  mocks.revision = head;
+
+  await runAction();
+
+  expect(mocks.nativeCommands).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
+    'https://api.github.com/repos/o/r/actions/runs/456',
+    `https://api.github.com/repos/o/r/contents/${workflow}?ref=${head}`,
+  ]);
+  if (!allowed) {
+    expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('workflow-run-source-mismatch'));
+    expect(mocks.acquire).not.toHaveBeenCalled();
+  }
 });
 
 it('waits once for GitHub PR mergeability to finish', async () => {
@@ -612,6 +646,36 @@ it('accepts a source base SHA that differs from the current target branch tip', 
   expect(mocks.nativeCommands).toHaveBeenCalledOnce();
   expect((await uploadedReports())[0]?.source).toMatchObject({ baseRef: 'main', base });
 });
+
+it.each([['ahead', true], ['behind', false], ['diverged', false]] as const)(
+  'checks target ancestry against the trigger snapshot before execution (%s)', async (status, allowed) => {
+    const snapshotBase = 'f'.repeat(40);
+    const { run, pull } = await workflowRun({}, {}, [base, head], 'pull_request', 'candidate', workflow, snapshotBase);
+    const runUrl = 'https://api.github.com/repos/o/r/actions/runs/456';
+    const pullUrl = 'https://api.github.com/repos/o/r/pulls/3';
+    const branchUrl = 'https://api.github.com/repos/o/r/branches/main';
+    const compareUrl = `https://api.github.com/repos/o/r/compare/${snapshotBase}...${base}?per_page=1`;
+    const mergeUrl = `https://api.github.com/repos/o/r/git/commits/${merge}`;
+    mocks.fetch.mockReset().mockImplementation(async (url) => {
+      if (url === runUrl) return Response.json(run);
+      if (url === pullUrl) return Response.json(pull);
+      if (url === branchUrl) return Response.json({ name: 'main', commit: { sha: base } });
+      if (url === compareUrl) return Response.json({ status });
+      if (url === mergeUrl) return testMerge([base, head]);
+      throw new Error('Unexpected GitHub request.');
+    });
+
+    await runAction();
+
+    expect(mocks.nativeCommands).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
+      runUrl, pullUrl, branchUrl, compareUrl, ...(allowed ? [mergeUrl] : []),
+    ]);
+    if (!allowed) {
+      expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('workflow-run-source-mismatch'));
+      expect(mocks.acquire).not.toHaveBeenCalled();
+    }
+  });
 
 it('rejects a test merge that uses a stale target branch tip', async () => {
   const mergeBase = 'f'.repeat(40);
@@ -654,6 +718,25 @@ it('reports a verified earlier merge after the PR target branch advances', async
   ]);
   expect(mocks.post).not.toHaveBeenCalled();
 });
+
+it.each([
+  ['removed', []], ['reassociated', [{ number: 4, head: { sha: head }, base: { ref: 'other' } }]],
+] as const)(
+  'reports from the event PR snapshot after the live run association is %s', async (_label, pulls) => {
+    explicitReport();
+    await workflowRun({ pull_requests: pulls });
+
+    await runAction();
+
+    expect(mocks.setFailed).not.toHaveBeenCalled();
+    expect(mocks.setOutput).toHaveBeenCalledWith('outcome', 'passed');
+    expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
+      'https://api.github.com/repos/o/r/actions/runs/456',
+      `https://api.github.com/repos/o/r/git/commits/${merge}`,
+    ]);
+    expect(mocks.acquire).not.toHaveBeenCalled();
+    expect(mocks.nativeCommands).not.toHaveBeenCalled();
+  });
 
 it('rejects report evidence whose recorded merge parents do not match its source', async () => {
   explicitReport();
@@ -848,6 +931,65 @@ it('reports an unknown-revision run error without combining lint or baseline evi
   expect(mocks.warning).toHaveBeenCalledWith(expect.stringContaining('PR comment skipped'));
   expect(mocks.summaryRaw).toHaveBeenCalledWith(expect.stringContaining('invalid-input-or-context'));
   expect(mocks.summaryRaw).toHaveBeenCalledWith(expect.stringContaining('/artifacts/123'));
+});
+
+it.each(['discovered', 'explicit'])('preserves a candidate alongside an unknown-revision %s baseline error', async (mode) => {
+  const baseline = importedReport({
+    reportId: 'evals-baseline', revision: 'unknown', outcome: 'error',
+    completeness: 'unknown', category: 'policy', code: 'checkout-revision-changed',
+  });
+  delete baseline.executed;
+  delete baseline.passed;
+  delete baseline.failed;
+  delete baseline.groups;
+  discovery({ 123: importedReport(), 126: baseline });
+  mocks.inputs['baseline-report-id'] = 'evals-baseline';
+  if (mode === 'explicit') {
+    Object.assign(mocks.inputs, {
+      'source-artifact-id': '123', 'source-artifact-digest': 'd'.repeat(64),
+      'baseline-artifact-id': '126', 'baseline-artifact-digest': 'd'.repeat(64),
+    });
+  }
+
+  await runAction();
+
+  expect(mocks.setFailed).not.toHaveBeenCalled();
+  expect(mocks.setOutput).toHaveBeenCalledWith('outcome', 'passed');
+  expect(mocks.post).toHaveBeenCalledExactlyOnceWith(
+    expect.anything(), expect.objectContaining({ reportId: 'evals' }),
+    expect.objectContaining({ reportId: 'evals', outcome: 'passed' }), 123, undefined,
+  );
+  expect(mocks.warning).toHaveBeenCalledWith(expect.stringContaining('baseline checkout revision is unknown'));
+  expect(mocks.summaryRaw).toHaveBeenNthCalledWith(1,
+    renderReport(baseline, { runUrl: 'https://github.com/o/r/actions/runs/100', artifactId: 126 }) +
+      renderRunDiagnostics(baseline),
+  );
+  expect(mocks.summaryRaw).toHaveBeenLastCalledWith(
+    renderReport(importedReport(), { runUrl: 'https://github.com/o/r/actions/runs/100', artifactId: 123 }) +
+      renderRunDiagnostics(importedReport()),
+  );
+  expect(mocks.acquire).not.toHaveBeenCalled();
+  expect(mocks.nativeCommands).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['passing', { outcome: 'passed' }],
+  ['from another attempt', { outcome: 'error', workflowRunAttempt: 2 }],
+] as const)('still rejects an unknown-revision baseline that is %s', async (_label, change) => {
+  discovery({
+    123: importedReport(),
+    126: importedReport({ reportId: 'evals-baseline', revision: 'unknown', ...change }),
+  });
+  mocks.inputs['baseline-report-id'] = 'evals-baseline';
+
+  await runAction();
+
+  expect(mocks.setFailed).toHaveBeenCalledOnce();
+  expect(mocks.setOutput).toHaveBeenCalledWith('outcome', 'error');
+  expect(mocks.setOutput).not.toHaveBeenCalledWith('outcome', 'passed');
+  expect(mocks.warning).not.toHaveBeenCalledWith(expect.stringContaining('baseline checkout revision is unknown'));
+  expect(mocks.post).not.toHaveBeenCalled();
+  expect(mocks.nativeCommands).not.toHaveBeenCalled();
 });
 
 it('rejects a passing report with an unknown checkout revision', async () => {

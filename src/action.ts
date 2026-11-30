@@ -159,6 +159,11 @@ export async function runAction(): Promise<void> {
           };
         }
       }
+      if (baseline?.report.revision === 'unknown') {
+        core.warning('The baseline checkout revision is unknown; its error is summarized separately without comparing it to the candidate.');
+        await writeSummary(baseline.report, baseline.artifactId);
+        baseline = undefined;
+      }
       assertReportEvidence(reportPrefix(inputs.reportId), imported, primary.id, companion, baseline);
       publishOutputs(imported);
       if (pullNumber !== undefined) {
