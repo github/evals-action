@@ -733,8 +733,8 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
   const outcomes: Report['outcome'][] = ['error', 'not-run', 'validated', 'passed', 'failed', 'cancelled'];
   const outcome = string(raw.outcome, 'outcome') as Report['outcome'];
   if (!outcomes.includes(outcome)) throw new Error('Invalid structured report outcome.');
-  if (revision === 'unknown' && outcome !== 'error' && outcome !== 'not-run') {
-    throw new Error('A successful structured report requires a checkout revision.');
+  if (revision === 'unknown' && outcome !== 'error') {
+    throw new Error('A non-error structured report requires a checkout revision.');
   }
   const completeness = string(raw.completeness, 'completeness') as Report['completeness'];
   if (!['complete', 'partial', 'unknown'].includes(completeness)) throw new Error('Invalid structured report completeness.');

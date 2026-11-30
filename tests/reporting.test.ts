@@ -210,6 +210,15 @@ describe('minimal presentation projections', () => {
       expect(() => parseStructuredReport(artifact({ revision: 'unknown' }), expectation({ revision: 'unknown' })))
         .toThrow(/requires a checkout revision/);
     });
+    it('requires a checkout revision for an empty not-run report', () => {
+      const empty = { outcome: 'not-run', executed: 0, passed: 0, failed: 0, groups: [],
+        code: 'native-empty-selection' };
+      expect(parseStructuredReport(artifact(empty), expectation())).toMatchObject(empty);
+      for (const revision of ['a'.repeat(40), 'unknown']) {
+        expect(() => parseStructuredReport(artifact({ ...empty, revision: 'unknown' }), expectation({ revision })))
+          .toThrow(/requires a checkout revision/);
+      }
+    });
     it.each([
       ['executed results', { executed: 1, passed: 1, failed: 0, groups: passed().groups }],
       ['engine identity', { engine: { version: '0.19.0', sha256: 'd'.repeat(64) } }],

@@ -990,11 +990,14 @@ it('can summarize an early execution error whose checkout revision is unknown', 
 });
 
 it.each(['pull_request', 'workflow_run'].flatMap((event) =>
-  ['discovered', 'explicit'].map((artifact) => ({ event, artifact })),
-))('rejects unbound native results in a $event $artifact error artifact', async ({ event, artifact }) => {
+  ['discovered', 'explicit'].flatMap((artifact) =>
+    (['error', 'not-run'] as const).map((outcome) => ({ event, artifact, outcome }))),
+))('rejects unbound native results in a $event $artifact $outcome artifact', async ({ event, artifact, outcome }) => {
   const report = importedReport({
-    revision: 'unknown', outcome: 'error', completeness: 'partial',
-    category: 'execution', code: 'native-command-failed',
+    revision: 'unknown', outcome, completeness: outcome === 'not-run' ? 'complete' : 'partial',
+    category: outcome === 'not-run' ? 'none' : 'execution',
+    code: outcome === 'not-run' ? 'native-empty-selection' : 'native-command-failed',
+    ...(outcome === 'not-run' ? { executed: 0, passed: 0, failed: 0, groups: [] } : {}),
     ...(event === 'workflow_run' ? { source } : {}),
   });
   if (artifact === 'discovered') discovery({ 123: report });
@@ -1005,8 +1008,8 @@ it.each(['pull_request', 'workflow_run'].flatMap((event) =>
 
   expect(mocks.setFailed).toHaveBeenCalledOnce();
   expect(mocks.setOutput).toHaveBeenCalledWith('outcome', 'error');
-  expect(mocks.setOutput).not.toHaveBeenCalledWith('executed', 1);
-  expect(mocks.setOutput).not.toHaveBeenCalledWith('passed', 1);
+  expect(mocks.setOutput).not.toHaveBeenCalledWith('executed', expect.anything());
+  expect(mocks.setOutput).not.toHaveBeenCalledWith('passed', expect.anything());
   expect(mocks.download).toHaveBeenCalledOnce();
   expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
     ...(event === 'workflow_run' ? ['https://api.github.com/repos/o/r/actions/runs/456/attempts/2'] : []),

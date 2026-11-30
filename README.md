@@ -323,6 +323,8 @@ Artifacts uploaded by older Action versions require explicit IDs/digests.
 An unknown checkout revision can preserve a pre-execution error, but cannot
 carry native groups, engine/run identity, or nonzero execution/verdict counts.
 Partial native results still require a known, verified checkout revision.
+An imported `not-run` outcome, including an empty selection, also requires a
+verified checkout revision.
 
 ### Baseline vs. Candidate PR comparison
 
