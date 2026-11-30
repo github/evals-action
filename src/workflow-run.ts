@@ -58,6 +58,15 @@ async function verifyBaseLineage(client: GitHubClient, repo: string, base: strin
   }
 }
 
+function requireTestMerge(merge: Record<string, unknown>, revision: string, base: string, head: string): void {
+  const committer = object(merge.committer), verification = object(merge.verification);
+  // GitHub's signed test-merge metadata binds both recorded SHAs.
+  requireSource(merge.sha === revision && Array.isArray(merge.parents) && merge.parents.length === 2 &&
+    object(merge.parents[0]).sha === base && object(merge.parents[1]).sha === head &&
+    committer.name === 'GitHub' && committer.email === 'noreply@github.com' && verification.verified === true &&
+    merge.message === `Merge ${head} into ${base}`);
+}
+
 async function mergeablePull(client: GitHubClient, repo: string, number: number, head: string, baseRef: string) {
   for (let attempt = 0; attempt < 6; attempt++) {
     const pull = object(await client.request('GET', `/repos/${repo}/pulls/${number}`));
@@ -86,8 +95,9 @@ export async function verifyWorkflowRun(client: GitHubClient, payload: unknown, 
     !receivingWorkflow.includes('/') && !receivingWorkflow.includes('\\'));
   const runId = id(trigger.id), attempt = id(trigger.run_attempt), head = sha(trigger.head_sha);
   const source: WorkflowRunSource = { workflow, runId, attempt, head, trustedWorkflowSha: sha(trustedSha) };
-  // Read the latest attempt, not an old successful attempt superseded by a rerun.
-  const run = object(await client.request('GET', `/repos/${repo}/actions/runs/${runId}`));
+  // Execution rejects superseded attempts; reports stay bound to their completed source attempt.
+  const attemptPath = mode === 'report' ? `/attempts/${attempt}` : '';
+  const run = object(await client.request('GET', `/repos/${repo}/actions/runs/${runId}${attemptPath}`));
   for (const candidate of [trigger, run]) {
     requireSource(candidate.id === runId && candidate.run_attempt === attempt && candidate.head_sha === head &&
       candidate.workflow_id === id(trigger.workflow_id) && candidate.path === workflow && candidate.event === trigger.event &&
@@ -119,8 +129,7 @@ export async function verifyWorkflowRun(client: GitHubClient, payload: unknown, 
   await verifyBaseLineage(client, repo, baseSha, sha(snapshot.baseSha));
   const revision = sha(pull.merge_commit_sha);
   const merge = object(await client.request('GET', `/repos/${repo}/git/commits/${revision}`));
-  requireSource(merge.sha === revision && Array.isArray(merge.parents) && merge.parents.length === 2 &&
-    object(merge.parents[0]).sha === baseSha && object(merge.parents[1]).sha === head);
+  requireTestMerge(merge, revision, baseSha, head);
   requireSource(base.ref === snapshot.baseRef);
   return { source: { ...source, pullNumber: snapshot.number, baseRef: snapshot.baseRef, base: baseSha }, revision };
 }
@@ -139,11 +148,6 @@ export async function verifyRecordedRevision(
   const base = sha(source.base), floor = sha(snapshotBase);
   const commitSha = sha(revision);
   const merge = object(await client.request('GET', `/repos/${repo}/git/commits/${commitSha}`));
-  const committer = object(merge.committer), verification = object(merge.verification);
-  // Only GitHub signs as this committer; its generated test-merge message binds both recorded SHAs.
-  requireSource(merge.sha === commitSha && Array.isArray(merge.parents) && merge.parents.length === 2 &&
-    object(merge.parents[0]).sha === base && object(merge.parents[1]).sha === head &&
-    committer.name === 'GitHub' && committer.email === 'noreply@github.com' && verification.verified === true &&
-    merge.message === `Merge ${head} into ${base}`);
+  requireTestMerge(merge, commitSha, base, head);
   await verifyBaseLineage(client, repo, base, floor);
 }

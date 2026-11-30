@@ -157,10 +157,10 @@ jobs:
           working-directory: evals
 ```
 
-The Action checks the triggering run and its latest successful attempt against
-GitHub, verifies the open PR's head and target branch, and requires the checkout
-to be the current test merge of the PR head and independently fetched target
-branch tip, with that tip equal to or descended from the trigger's PR base
+Before execution, the Action checks the triggering run and its latest successful
+attempt against GitHub, verifies the open PR's head and target branch, and requires
+the checkout to be GitHub's current signed test merge of the PR head and
+independently fetched target branch tip, with that tip equal to or descended from the trigger's PR base
 snapshot. GitHub's pending mergeability calculation is retried briefly;
 missing or ambiguous PR associations and stale merges fail closed. For a successful default-branch
 push from the configured workflow, check out `github.event.workflow_run.head_sha`
@@ -170,7 +170,8 @@ Both execution and reporting read this configuration at the source head with
 `contents: read`; unfiltered or tag-capable triggers cannot prove that a short
 ref name identifies a branch rather than a same-named tag.
 Use the same `source-workflow` for a separate `report` job; it verifies
-the source run and that a recorded PR revision is GitHub's signed test merge of
+the recorded source attempt, even after a source workflow rerun, and that a
+recorded PR revision is GitHub's signed test merge of
 the verified head into a base at or after the trigger's PR base snapshot,
 using the triggering event's PR association, without requiring the live run
 association, PR or target branch to remain unchanged. It needs no candidate

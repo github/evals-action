@@ -30,7 +30,7 @@ executors and graders. Fork `pull_request` jobs and `pull_request_target` are ex
 
 Before acquisition the Action binds HEAD to `GITHUB_SHA` for ordinary supported
 events. A default-branch `workflow_run` instead checks the configured source
-workflow, same-repository run and successful attempt against the GitHub API.
+workflow, same-repository run and latest successful attempt against the GitHub API.
 For PR sources it requires a single open same-repository PR and verifies the
 candidate merge, both parents and the target tip's ancestry from the triggering
 base snapshot. For default-branch pushes it requires the source head and checks
@@ -38,10 +38,11 @@ the source workflow at that commit for branch-only push filters. Tag-capable or
 unfiltered push triggers are refused because run metadata's short branch name
 does not distinguish a same-named tag. HEAD is checked again before execution. Report import independently
 verifies the expected identity; artifacts alone cannot establish provenance.
-For PR sources, a recorded revision must be a GitHub-signed `Merge <head> into
+For PR sources, execution and reporting require a GitHub-signed `Merge <head> into
 <base>` commit with those parents, and its base must equal or descend from the
-trigger's PR base snapshot. Report mode uses the triggering event's PR association,
-not the live run association, and does not recheck live PR state, so this
+trigger's PR base snapshot. Report mode reads the recorded successful source attempt,
+even after a rerun, and uses the triggering event's PR association, not the live run
+association. It does not recheck live PR state, so this
 does not prove the base was the target tip: users who can write to the repository
 can still create signed merges or retarget the PR. Rewritten target history fails closed.
 Workflow preparation can still intentionally change files in that checkout;
