@@ -616,6 +616,39 @@ it.each([
   }
 });
 
+it.each(([
+  ['matching artifact', head, false, 'on:\n  push:\n    branches: [main]', true],
+  ['different revision', merge, false, 'on:\n  push:\n    branches: [main]', false],
+  ['PR-shaped source', head, true, 'on:\n  push:\n    branches: [main]', false],
+  ['tag-capable workflow', head, false, 'on:\n  push:\n    branches: [main]\n    tags: [main]', false],
+  ['unfiltered workflow', head, false, 'on: push', false],
+] as const).flatMap(([label, revision, pullSource, text, allowed]) =>
+  ['discovered', 'explicit'].map((artifact) => ({ label, revision, pullSource, text, allowed, artifact })),
+))('reports a push from a $artifact artifact: $label', async ({ revision, pullSource, text, allowed, artifact }) => {
+  const pushSource = { workflow, runId: 456, attempt: 2, head, trustedWorkflowSha: source.trustedWorkflowSha };
+  const report = importedReport({ revision, source: pullSource ? source : pushSource });
+  if (artifact === 'discovered') discovery({ 123: report });
+  else explicitReport(report);
+  await workflowRun({}, {}, [], 'push', 'main', workflow, base, base, 0, true, {}, text);
+
+  await runAction();
+
+  expect(mocks.setOutput).toHaveBeenCalledWith('outcome', allowed ? 'passed' : 'error');
+  if (allowed) expect(mocks.setFailed).not.toHaveBeenCalled();
+  else expect(mocks.setFailed).toHaveBeenCalledOnce();
+  const readsArtifact = text === 'on:\n  push:\n    branches: [main]';
+  expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
+    'https://api.github.com/repos/o/r/actions/runs/456/attempts/2',
+    `https://api.github.com/repos/o/r/contents/${workflow}?ref=${head}`,
+    ...(readsArtifact && artifact === 'discovered'
+      ? ['https://api.github.com/repos/o/r/actions/runs/100/artifacts?per_page=100&page=1'] : []),
+  ]);
+  expect(mocks.download).toHaveBeenCalledTimes(readsArtifact ? 1 : 0);
+  expect(mocks.acquire).not.toHaveBeenCalled();
+  expect(mocks.nativeCommands).not.toHaveBeenCalled();
+  expect(mocks.post).not.toHaveBeenCalled();
+});
+
 it('waits once for GitHub PR mergeability to finish', async () => {
   await workflowRun({}, {}, [base, head], 'pull_request', 'candidate', workflow, base, base, 1);
   await runAction();
