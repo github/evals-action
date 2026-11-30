@@ -315,8 +315,10 @@ Providing the primary ID/digest pair bypasses discovery entirely; it reports
 only that artifact and any explicitly supplied lint companion, preserving
 existing workflows without requiring `actions: read`. Alternatively, supply
 only the lint ID/digest pair to override lint while discovering run evidence.
-Overrides still undergo digest and repository/run/attempt checks; combined
-reports must also agree on checkout revision.
+Overrides still undergo digest and repository/run/attempt checks. Each known
+checkout revision must match `GITHUB_SHA` on ordinary events or pass
+`workflow_run` source verification. Combined reports must also agree on checkout
+revision.
 Artifacts uploaded by older Action versions require explicit IDs/digests.
 An unknown checkout revision can preserve a pre-execution error, but cannot
 carry native groups, engine/run identity, or nonzero execution/verdict counts.
@@ -530,7 +532,10 @@ Report mode discovers artifacts using the authenticated current-run listing
 and its SHA-256 digests, or uses explicit ID/digest pairs. It downloads the
 selected artifacts itself, verifies digests and current
 repository/run/attempt identity, and accepts only a bounded
-`report.json`. A companion must be successful lint from the same run/revision,
+`report.json`. Each known artifact revision must match `GITHUB_SHA` on ordinary
+events or pass `workflow_run` source verification. Unknown-revision
+pre-execution errors without native evidence can be summarized separately.
+A companion must be successful lint from the same run/revision,
 but it can originate in a separate lint job. On events other than `pull_request`,
 report mode writes the verified report to the job summary without calling
 comment APIs. PR-sourced execution verifies the live PR and target tip; report

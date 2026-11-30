@@ -75,9 +75,12 @@ For stronger separation, use the same Action in independent lint, run, and
 report jobs. Grant the run job only contents read and Copilot permission; grant
 the report job contents read and PR-write, but no Copilot permission. Explicit
 run rejects `report-token`. Reporting downloads and digest-verifies the current
-run's structured artifacts and checks repository/run/attempt identity and
-revision consistency across combined reports. PR comments additionally validate
-the reported revision against the current PR.
+run's structured artifacts and checks repository/run/attempt identity. Each
+known artifact revision must match `GITHUB_SHA` on ordinary events or pass
+`workflow_run` source verification, in addition to revision consistency across
+combined reports. Unknown-revision pre-execution errors without native evidence
+can be summarized separately. PR comments additionally validate the reported
+revision against the current PR.
 It never invokes Vally. Separate jobs reduce evaluator access to PR-write
 authority; they are optional, not a platform requirement.
 
