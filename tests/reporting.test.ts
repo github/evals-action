@@ -3,8 +3,10 @@ import {
   classifyGroupTransition, displayCount, escapeMarkdown, formatDurationDelta, formatScoreDelta,
   formatSignedCount, formatTokenDelta, parseStructuredReport, renderComparisonSection,
   renderMatrix, renderReport, renderRunDiagnostics, renderSummary, structuredReport, type Report,
+  type ReportExpectation,
 } from '../src/reporting.js';
 import { commentMarker, orderedBody, selectComment } from '../src/comments.js';
+import type { WorkflowRunSource } from '../src/workflow-run.js';
 
 describe('minimal presentation projections', () => {
   const report = (overrides: Partial<Report> = {}): Report => ({
@@ -126,6 +128,101 @@ describe('minimal presentation projections', () => {
         workflowRunAttempt: 1, revision: 'a'.repeat(40), ...expected,
       })).toThrow(/identity/);
     }
+  });
+  describe('workflow_run source identity', () => {
+    const source: WorkflowRunSource = {
+      workflow: '.github/workflows/ci.yml', runId: 456, attempt: 2, head: 'd'.repeat(40),
+      pullNumber: 3, baseRef: 'main', base: 'e'.repeat(40), trustedWorkflowSha: 'b'.repeat(40),
+    };
+    const push: WorkflowRunSource = {
+      workflow: source.workflow, runId: 456, attempt: 2, head: source.head, trustedWorkflowSha: source.trustedWorkflowSha,
+    };
+    const passed = (value: WorkflowRunSource = source) => report({
+      outcome: 'passed', executed: 1, passed: 1, failed: 0, source: value,
+      groups: [{ identity: 'c'.repeat(64), passed: true, trials: 1, stimuliRun: 1, stimuliTotal: 1, skipped: 0 }],
+    });
+    const expectation = (change: Partial<ReportExpectation> = {}): ReportExpectation => ({
+      reportId: 'evals', repository: 'o/r', workflowRunId: 100,
+      workflowRunAttempt: 1, revision: 'a'.repeat(40), source, ...change,
+    });
+    const artifact = (change: Record<string, unknown> = {}) => JSON.stringify({ ...passed(), ...change });
+    const withSource = (change: Record<string, unknown>, rest: Record<string, unknown> = {}) =>
+      artifact({ source: { ...source, ...change }, ...rest });
+    const earlyError = { outcome: 'error', category: 'execution', code: 'workflow-run-source-mismatch',
+      executed: undefined, passed: undefined, failed: undefined, groups: undefined };
+
+    it('round-trips PR and push sources and accepts a recorded base the expectation omits', () => {
+      for (const value of [source, push]) {
+        expect(parseStructuredReport(structuredReport(passed(value)), expectation({ source: value }))).toEqual(passed(value));
+      }
+      const withoutBase: WorkflowRunSource = { ...source };
+      delete withoutBase.base;
+      expect(parseStructuredReport(artifact(), expectation({ source: withoutBase })).source).toEqual(source);
+    });
+    it.each([
+      ['an unknown key', withSource({ token: 'x' })],
+      ['only a PR number', artifact({ source: { ...push, pullNumber: 3 } })],
+      ['a PR without a base', artifact({ source: { ...push, pullNumber: 3, baseRef: 'main' } })],
+      ['a base without a PR', artifact({ source: { ...push, base: source.base } })],
+      ['an uppercase head', withSource({ head: 'D'.repeat(40) })],
+      ['a short base', withSource({ base: 'e'.repeat(39) })],
+      ['a non-hex trusted workflow SHA', withSource({ trustedWorkflowSha: 'g'.repeat(40) })],
+      ['a nested workflow path', withSource({ workflow: '.github/workflows/nested/ci.yml' })],
+      ['a bare workflow path', withSource({ workflow: 'ci.yml' })],
+      ['a non-YAML workflow path', withSource({ workflow: '.github/workflows/ci.txt' })],
+      ['a backslash workflow path', withSource({ workflow: '.github\\workflows\\ci.yml' })],
+      ['a traversing workflow path', withSource({ workflow: '.github/workflows/../ci.yml' })],
+      ['a zero attempt', withSource({ attempt: 0 })],
+    ])('rejects a source with %s', (_name, text) => {
+      expect(() => parseStructuredReport(text, expectation())).toThrow(/Invalid structured report source/);
+    });
+    it.each([
+      ['run', withSource({ runId: 457 })],
+      ['attempt', withSource({ attempt: 1 })],
+      ['workflow', withSource({ workflow: '.github/workflows/other.yml' })],
+      ['head', withSource({ head: 'f'.repeat(40) })],
+      ['trusted workflow', withSource({ trustedWorkflowSha: 'c'.repeat(40) })],
+      ['PR number', withSource({ pullNumber: 4 })],
+      ['base ref', withSource({ baseRef: 'release' })],
+      ['base', withSource({ base: 'f'.repeat(40) })],
+      ['push-for-PR', artifact({ source: push })],
+      ['missing-source', artifact({ source: undefined })],
+      ['missing-source known-revision error', artifact({ source: undefined, ...earlyError })],
+      ['missing-source unknown-revision not-run', artifact({ source: undefined, revision: 'unknown', outcome: 'not-run', executed: 0 })],
+      ['early-error source', withSource({ attempt: 1 }, { revision: 'unknown', ...earlyError })],
+    ])('rejects a %s mismatch', (_name, text) => {
+      expect(() => parseStructuredReport(text, expectation())).toThrow(/identity/);
+    });
+    it('rejects PR sources for push expectations and sources nobody expected', () => {
+      const sourceFree = expectation();
+      delete sourceFree.source;
+      expect(() => parseStructuredReport(artifact(), expectation({ source: push }))).toThrow(/identity/);
+      expect(() => parseStructuredReport(artifact(), sourceFree)).toThrow(/identity/);
+    });
+    it('accepts unknown revisions only for errors and never for successful reports', () => {
+      const unsourced = artifact({ source: undefined, revision: 'unknown', ...earlyError });
+      expect(parseStructuredReport(unsourced, expectation())).toMatchObject({ revision: 'unknown', outcome: 'error' });
+      expect(parseStructuredReport(unsourced, expectation()).source).toBeUndefined();
+      expect(parseStructuredReport(artifact({ revision: 'unknown', ...earlyError }), expectation()).source).toEqual(source);
+      expect(parseStructuredReport(artifact(), expectation({ revision: 'unknown' })).revision).toBe('a'.repeat(40));
+      expect(() => parseStructuredReport(artifact({ revision: 'unknown' }), expectation()))
+        .toThrow(/requires a checkout revision/);
+      expect(() => parseStructuredReport(artifact({ revision: 'unknown' }), expectation({ revision: 'unknown' })))
+        .toThrow(/requires a checkout revision/);
+    });
+    it('claims a verified base only for a known merge revision', () => {
+      const withoutBase: WorkflowRunSource = { ...source };
+      delete withoutBase.base;
+      const unverified = { ...source, base: 'f'.repeat(40) };
+      const early = parseStructuredReport(artifact({ source: unverified, revision: 'unknown', ...earlyError }),
+        expectation({ source: withoutBase, revision: 'unknown' }));
+      const diagnostics = renderRunDiagnostics(early);
+      expect(diagnostics).toContain(`| Source head | ${source.head} |`);
+      expect(diagnostics).toContain('| Source PR | #3 |');
+      expect(diagnostics).not.toContain('Verified base');
+      expect(diagnostics).not.toContain(unverified.base);
+      expect(renderRunDiagnostics(passed())).toContain(`| Verified base | main at ${source.base} |`);
+    });
   });
   it('rejects arbitrary, malformed, inconsistent, oversized or recursively reportable data', () => {
     const expectation = {

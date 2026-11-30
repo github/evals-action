@@ -71,6 +71,7 @@ export async function runAction(): Promise<void> {
     inputs = parseInputs((name) => core.getInput(name, { trimWhitespace: false }));
     report.reportId = inputs.reportId;
     let revision = checkoutRevision(requiredEnv('GITHUB_SHA'));
+    let snapshotBase: string | undefined;
     if (!allMode && !reportMode && reportToken) throw new NativeError('report-token-only-valid-for-all-or-report', 'configuration');
     if (process.env.GITHUB_EVENT_NAME === 'workflow_run') {
       if (!inputs.sourceWorkflow) throw new NativeError('source-workflow-required', 'configuration');
@@ -81,6 +82,7 @@ export async function runAction(): Promise<void> {
       );
       report.source = verified.source;
       revision = verified.revision;
+      snapshotBase = verified.snapshotBase;
       core.info('workflow_run results are published to the job summary and artifacts, not to PR comments.');
     } else if (inputs.sourceWorkflow) throw new NativeError('source-workflow-requires-workflow-run', 'configuration');
     if (reportMode) {
@@ -114,7 +116,9 @@ export async function runAction(): Promise<void> {
       const readEvidence = async (id: number, digest: string, name: string | readonly string[], command?: 'run' | 'lint') => {
         const evidence = await readReportArtifact(id, digest, name, revision, report.source, command);
         if (reportClient) {
-          await verifyRecordedRevision(reportClient, requiredEnv('GITHUB_REPOSITORY'), evidence.revision, evidence.source);
+          await verifyRecordedRevision(
+            reportClient, requiredEnv('GITHUB_REPOSITORY'), evidence.revision, evidence.source, snapshotBase,
+          );
         }
         return evidence;
       };

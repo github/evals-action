@@ -35,6 +35,11 @@ For PR sources it requires a single open same-repository PR and verifies the
 candidate merge and both parents; for default-branch pushes it requires the
 source head. HEAD is checked again before execution. Report import independently
 verifies the expected identity; artifacts alone cannot establish provenance.
+For PR sources, a recorded revision must be a GitHub-signed `Merge <head> into
+<base>` commit with those parents, and its base must equal or descend from the
+trigger's PR base snapshot. Report mode does not recheck live PR state, so this
+does not prove the base was the target tip: users who can write to the repository
+can still create signed merges or retarget the PR. Rewritten target history fails closed.
 Workflow preparation can still intentionally change files in that checkout;
 the reported Git revision is not a claim that all working files are unchanged.
 The default `all` step, or an explicit `run` step, is the team's execution

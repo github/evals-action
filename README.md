@@ -164,9 +164,10 @@ branch tip. GitHub's pending mergeability calculation is retried briefly;
 missing or ambiguous PR associations and stale merges fail closed. For a successful default-branch
 push from the configured workflow, check out `github.event.workflow_run.head_sha`
 instead. Use the same `source-workflow` for a separate `report` job; it verifies
-the source run and recorded merge parents without requiring the PR or target
-branch to remain at the same live merge state, and needs no candidate checkout
-or PR-write permission.
+the source run and that a recorded PR revision is GitHub's signed test merge of
+the verified head into a base at or after the trigger's PR base snapshot,
+without requiring the PR or target branch to remain at the same live merge
+state, and needs no candidate checkout or PR-write permission.
 Results appear in the job summary and artifacts, not a PR comment.
 
 Review the candidate before approving the job. Lint can load project code;
@@ -376,7 +377,7 @@ explicit lint rejects execution overrides.
 | `eval-paths` | Newline-separated literal paths for all/run. Spaces are preserved. No shell expansion. |
 | `tags` | Newline-separated native filters for all/run, e.g. `cost=free` or `flaky!=yes`. |
 | `github-token` | Defaults to `${{ github.token }}`. Used for model auth and PR reporting in all; artifact discovery and PR commenting in report; not forwarded in explicit lint/run. Discovery requires `actions: read`. |
-| `source-workflow` | Required only for `workflow_run`, including `report`: the literal source workflow path, e.g. `.github/workflows/ci.yml`. Provenance checks use `github-token` and require `actions: read`; PR execution also needs `pull-requests: read` and `contents: read`, while PR report verification needs `contents: read` to validate recorded merge parents. |
+| `source-workflow` | Required only for `workflow_run`, including `report`: the literal source workflow path, e.g. `.github/workflows/ci.yml`. Provenance checks use `github-token` and require `actions: read`; PR execution also needs `pull-requests: read` and `contents: read`, while PR report verification needs `contents: read` to validate the recorded GitHub test merge and its base lineage. |
 | `copilot-token` | Optional explicit model token. Overrides automatic model auth in all; supports workflow-token auth in explicit run. |
 | `credential-env` | Advanced evaluator credential variable names, one per line, for BYOK/custom providers. Supplying these disables automatic model-token injection in all. Never put values here. Cannot list `COPILOT_GITHUB_TOKEN` with `copilot-token`. |
 | `report-token` | Optional bot/App comment token override for all/report. Discovery uses `github-token`, falling back to this token if absent. Human/PAT reporters are refused. Not valid on explicit lint/run. |
@@ -444,7 +445,8 @@ For `push`, `pull_request` and `workflow_dispatch`, checkout HEAD must match
 `GITHUB_SHA`. The only other supported trigger is the verified default-branch
 `workflow_run` described above. Its reports distinguish the trusted workflow
 revision from the evaluated commit and identify the source workflow, run,
-attempt, head and (for PR sources) PR number. An artifact cannot select a SHA.
+attempt, head and (for PR sources) PR number. An artifact cannot select a SHA;
+a recorded PR revision must be GitHub's signed test merge of the verified head.
 For `pull_request` events, PR comment publication additionally requires the
 reported checkout revision to match the current PR head or merge revision.
 Configure protected environment approvals and minimum job permissions, including
@@ -517,8 +519,9 @@ repository/run/attempt identity, and accepts only a bounded
 but it can originate in a separate lint job. On events other than `pull_request`,
 report mode writes the verified report to the job summary without calling
 comment APIs. PR-sourced execution verifies the live PR and target tip; report
-mode verifies the source run and recorded merge parents without depending on
-current PR state.
+mode verifies the source run, GitHub's signed test merge of the verified head,
+and that its base descends from the trigger's PR base snapshot, without
+depending on current PR state.
 
 ## Example skill and eval
 

@@ -503,9 +503,15 @@ const source = {
   workflow, runId: 456, attempt: 2, head, pullNumber: 3, baseRef: 'main', base,
   trustedWorkflowSha: 'b'.repeat(40),
 };
+const testMerge = (parents: string[], change: Record<string, unknown> = {}) => Response.json({
+  sha: merge, parents: parents.map((sha) => ({ sha })), message: `Merge ${head} into ${base}`,
+  committer: { name: 'GitHub', email: 'noreply@github.com' }, verification: { verified: true, reason: 'valid' },
+  ...change,
+});
 async function workflowRun(change: Record<string, unknown> = {}, changePull: Record<string, unknown> = {},
   mergeParents = [base, head], event = 'pull_request', headBranch = 'candidate', sourceWorkflow = workflow,
-  sourceBase = base, baseTip = base, pendingMergeability = 0, reportOnly = mocks.inputs.command === 'report') {
+  sourceBase = base, baseTip = base, pendingMergeability = 0, reportOnly = mocks.inputs.command === 'report',
+  changeMerge: Record<string, unknown> = {}) {
   vi.stubEnv('GITHUB_EVENT_NAME', 'workflow_run');
   vi.stubEnv('GITHUB_SHA', source.trustedWorkflowSha);
   vi.stubEnv('GITHUB_WORKFLOW_REF', 'o/r/.github/workflows/evaluate.yml@refs/heads/main');
@@ -534,16 +540,25 @@ async function workflowRun(change: Record<string, unknown> = {}, changePull: Rec
       });
       mocks.fetch.mockResolvedValueOnce(Response.json({ artifacts }));
     }
-    mocks.fetch.mockResolvedValueOnce(Response.json({ sha: merge, parents: mergeParents.map((sha) => ({ sha })) }));
+    mocks.fetch.mockResolvedValueOnce(testMerge(mergeParents, changeMerge));
   } else {
     for (let pending = 0; pending < pendingMergeability; pending++) {
       mocks.fetch.mockResolvedValueOnce(Response.json({ ...pull, mergeable: null }));
     }
     mocks.fetch.mockResolvedValueOnce(Response.json(pull))
       .mockResolvedValueOnce(Response.json({ name: 'main', commit: { sha: baseTip } }))
-      .mockResolvedValueOnce(Response.json({ sha: merge, parents: mergeParents.map((sha) => ({ sha })) }));
+      .mockResolvedValueOnce(testMerge(mergeParents, changeMerge));
   }
   mocks.revision = merge;
+}
+function explicitReport(report = importedReport({ revision: merge, source })): void {
+  mocks.downloadReport = structuredReport(report);
+  mocks.inputs.command = 'report';
+  mocks.inputs.suite = '';
+  mocks.inputs['working-directory'] = '';
+  mocks.inputs['source-artifact-id'] = '123';
+  mocks.inputs['source-artifact-digest'] = 'd'.repeat(64);
+  mocks.inputs['report-token'] = 'test-report-token';
 }
 
 it('executes the verified PR merge checkout and records both workflow and source identities', async () => {
@@ -623,13 +638,7 @@ it('accepts @ in the receiving workflow filename', async () => {
 it('reports a verified earlier merge after the PR target branch advances', async () => {
   const advancedBase = 'f'.repeat(40);
   const advancedMerge = '9'.repeat(40);
-  mocks.downloadReport = structuredReport(importedReport({ revision: merge, source }));
-  mocks.inputs.command = 'report';
-  mocks.inputs.suite = '';
-  mocks.inputs['working-directory'] = '';
-  mocks.inputs['source-artifact-id'] = '123';
-  mocks.inputs['source-artifact-digest'] = 'd'.repeat(64);
-  mocks.inputs['report-token'] = 'test-report-token';
+  explicitReport();
   await workflowRun({}, {
     merge_commit_sha: advancedMerge,
     base: { repo: { full_name: 'o/r' }, sha: advancedBase, ref: 'main' },
@@ -647,13 +656,7 @@ it('reports a verified earlier merge after the PR target branch advances', async
 });
 
 it('rejects report evidence whose recorded merge parents do not match its source', async () => {
-  mocks.downloadReport = structuredReport(importedReport({ revision: merge, source }));
-  mocks.inputs.command = 'report';
-  mocks.inputs.suite = '';
-  mocks.inputs['working-directory'] = '';
-  mocks.inputs['source-artifact-id'] = '123';
-  mocks.inputs['source-artifact-digest'] = 'd'.repeat(64);
-  mocks.inputs['report-token'] = 'test-report-token';
+  explicitReport();
   await workflowRun({}, {}, [base, 'a'.repeat(40)], 'pull_request', 'candidate', workflow, base, base, 0, true);
 
   await runAction();
@@ -662,6 +665,93 @@ it('rejects report evidence whose recorded merge parents do not match its source
   expect(mocks.setOutput).toHaveBeenCalledWith('outcome', 'error');
   expect(mocks.post).not.toHaveBeenCalled();
 });
+
+it.each([
+  ['unsigned', { verification: { verified: false, reason: 'unsigned' } }],
+  ['non-GitHub committer', { committer: { name: 'Candidate', email: 'candidate@example.com' } }],
+  ['different base in its message', { message: `Merge ${head} into ${'f'.repeat(40)}` }],
+  ['different head in its message', { message: `Merge ${'a'.repeat(40)} into ${base}` }],
+] as const)('rejects report evidence whose recorded merge is %s', async (_label, commit) => {
+  explicitReport();
+  await workflowRun({}, {}, [base, head], 'pull_request', 'candidate', workflow, base, base, 0, true, commit);
+
+  await runAction();
+
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('workflow-run-source-mismatch'));
+  expect(mocks.setOutput).toHaveBeenCalledWith('outcome', 'error');
+  expect(mocks.post).not.toHaveBeenCalled();
+});
+
+it.each([['ahead', true], ['behind', false], ['diverged', false]] as const)(
+  'binds a recorded merge base to the trigger PR base snapshot (%s)', async (status, ok) => {
+    const snapshotBase = 'f'.repeat(40);
+    explicitReport();
+    await workflowRun({}, {}, [base, head], 'pull_request', 'candidate', workflow, snapshotBase, base, 0, true);
+    mocks.fetch.mockResolvedValueOnce(Response.json({ status }));
+
+    await runAction();
+
+    expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
+      'https://api.github.com/repos/o/r/actions/runs/456',
+      `https://api.github.com/repos/o/r/git/commits/${merge}`,
+      `https://api.github.com/repos/o/r/compare/${snapshotBase}...${base}?per_page=1`,
+    ]);
+    expect(mocks.setOutput).toHaveBeenCalledWith('outcome', ok ? 'passed' : 'error');
+    if (ok) expect(mocks.setFailed).not.toHaveBeenCalled();
+    else expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('workflow-run-source-mismatch'));
+  });
+
+it.each(['schedule', 'pull_request_target', 'issue_comment'])(
+  'rejects the unsupported %s event before acquiring or executing Vally', async (name) => {
+    vi.stubEnv('GITHUB_EVENT_NAME', name);
+    await runAction();
+    expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('unsupported-workflow-event'));
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(mocks.acquire).not.toHaveBeenCalled();
+    expect(mocks.nativeCommands).not.toHaveBeenCalled();
+  });
+
+it('requires source-workflow on workflow_run before API reads', async () => {
+  await workflowRun();
+  mocks.inputs['source-workflow'] = '';
+  await runAction();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('source-workflow-required'));
+  expect(mocks.fetch).not.toHaveBeenCalled();
+  expect(mocks.acquire).not.toHaveBeenCalled();
+  expect(mocks.nativeCommands).not.toHaveBeenCalled();
+});
+
+it.each(['pull_request', 'push', 'workflow_dispatch'])('rejects source-workflow on a %s event', async (name) => {
+  vi.stubEnv('GITHUB_EVENT_NAME', name);
+  mocks.inputs['source-workflow'] = workflow;
+  await runAction();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('source-workflow-requires-workflow-run'));
+  expect(mocks.fetch).not.toHaveBeenCalled();
+  expect(mocks.acquire).not.toHaveBeenCalled();
+  expect(mocks.nativeCommands).not.toHaveBeenCalled();
+});
+
+it.each(['workflow_dispatch', 'schedule', 'pull_request_target'])(
+  'rejects a %s source run before PR reads, acquisition or execution', async (event) => {
+    await workflowRun({}, {}, [base, head], event);
+    await runAction();
+    expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('workflow-run-source-mismatch'));
+    expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual(['https://api.github.com/repos/o/r/actions/runs/456']);
+    expect(mocks.acquire).not.toHaveBeenCalled();
+    expect(mocks.nativeCommands).not.toHaveBeenCalled();
+  });
+
+it.each([['closed', { state: 'closed' }], ['conflicted', { mergeable: false }]] as const)(
+  'rejects a %s PR without retrying or reading the target branch', async (_label, pr) => {
+    await workflowRun({}, pr);
+    await runAction();
+    expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('workflow-run-source-mismatch'));
+    expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([
+      'https://api.github.com/repos/o/r/actions/runs/456', 'https://api.github.com/repos/o/r/pulls/3',
+    ]);
+    expect(mocks.acquire).not.toHaveBeenCalled();
+    expect(mocks.nativeCommands).not.toHaveBeenCalled();
+  });
 
 it('rejects a comment-only token on explicit workflow_run execution before API reads', async () => {
   await workflowRun();

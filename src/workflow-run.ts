@@ -29,10 +29,10 @@ function sha(value: unknown): string {
 
 function linkedPull(value: unknown) {
   requireSource(Array.isArray(value) && value.length === 1);
-  const pull = object(value[0]);
-  const baseRef = object(pull.base).ref;
+  const pull = object(value[0]), base = object(pull.base);
+  const baseRef = base.ref;
   requireSource(typeof baseRef === 'string' && baseRef.length > 0);
-  return { number: id(pull.number), head: sha(object(pull.head).sha), baseRef };
+  return { number: id(pull.number), head: sha(object(pull.head).sha), baseRef, baseSha: base.sha };
 }
 
 async function mergeablePull(client: GitHubClient, repo: string, number: number, head: string, baseRef: string) {
@@ -50,7 +50,7 @@ async function mergeablePull(client: GitHubClient, repo: string, number: number,
 
 export async function verifyWorkflowRun(client: GitHubClient, payload: unknown, repo: string,
   workflow: string, workflowRef: string, trustedSha: string,
-  mode: 'execute' | 'report' = 'execute'): Promise<{ source: WorkflowRunSource; revision: string }> {
+  mode: 'execute' | 'report' = 'execute'): Promise<{ source: WorkflowRunSource; revision: string; snapshotBase?: string }> {
   const event = object(payload), repository = object(event.repository), trigger = object(event.workflow_run);
   const branch = repository.default_branch;
   const workflowRefPrefix = `${repo}/.github/workflows/`;
@@ -83,6 +83,7 @@ export async function verifyWorkflowRun(client: GitHubClient, payload: unknown, 
     return {
       source: { ...source, pullNumber: snapshot.number, baseRef: snapshot.baseRef },
       revision: 'unknown',
+      snapshotBase: sha(snapshot.baseSha),
     };
   }
   const pull = await mergeablePull(client, repo, snapshot.number, head, snapshot.baseRef);
@@ -100,6 +101,7 @@ export async function verifyWorkflowRun(client: GitHubClient, payload: unknown, 
 
 export async function verifyRecordedRevision(
   client: GitHubClient, repo: string, revision: string, source: WorkflowRunSource | undefined,
+  snapshotBase?: string,
 ): Promise<void> {
   if (revision === 'unknown') return;
   requireSource(source !== undefined);
@@ -108,9 +110,18 @@ export async function verifyRecordedRevision(
     requireSource(revision === head);
     return;
   }
-  const base = sha(source.base);
+  const base = sha(source.base), floor = sha(snapshotBase);
   const commitSha = sha(revision);
   const merge = object(await client.request('GET', `/repos/${repo}/git/commits/${commitSha}`));
+  const committer = object(merge.committer), verification = object(merge.verification);
+  // Only GitHub signs as this committer; its generated test-merge message binds both recorded SHAs.
   requireSource(merge.sha === commitSha && Array.isArray(merge.parents) && merge.parents.length === 2 &&
-    object(merge.parents[0]).sha === base && object(merge.parents[1]).sha === head);
+    object(merge.parents[0]).sha === base && object(merge.parents[1]).sha === head &&
+    committer.name === 'GitHub' && committer.email === 'noreply@github.com' && verification.verified === true &&
+    merge.message === `Merge ${head} into ${base}`);
+  // The trigger's PR base snapshot is a lower bound: later target tips are allowed, unrelated bases are not.
+  if (base !== floor) {
+    const comparison = object(await client.request('GET', `/repos/${repo}/compare/${floor}...${base}?per_page=1`));
+    requireSource(comparison.status === 'ahead');
+  }
 }
