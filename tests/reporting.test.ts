@@ -635,6 +635,15 @@ describe('minimal presentation projections', () => {
     expect(prBody).toContain('# Evals: ✅ Ship (passed)');
     expect(prBody).toContain('| **must-pass-eval** | ✅ **Ship** | Fixed failing eval · -31.5% output tokens (-456) · -11.4% duration |');
     expect(prBody).not.toContain('score ');
+
+    // Mixed scored baseline (<=0.21) vs scoreless candidate (0.22) keeps Score Delta column and renders '-' safely.
+    const scoredBaseline = report({
+      ...baseline,
+      groups: [{ ...baseline.groups![0]!, overallScore: 0.75, threshold: 0.8 }],
+    });
+    const mixedComparison = renderComparisonSection('### Compare', scoredBaseline, candidate);
+    expect(mixedComparison).toContain('| Eval | Baseline | Candidate | Score Delta | Turns Delta | Duration Delta | Token Delta | Transition |');
+    expect(mixedComparison).toContain('| must-pass-eval | failed (0.75) | passed | - | -2 | -4401ms (-11.4%) | -191 tokens (-0.3%; out: -456 / -31.5%) | fixed |');
   });
 });
 

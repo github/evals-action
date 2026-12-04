@@ -431,6 +431,8 @@ describe('native evidence projection', () => {
       .toThrow(/eval-summary/);
     expect(() => parseNativeEvidence([trial, { ...summary, evals: [{ ...summary.evals[0], hadGradingErrors: 'false' }] }].map((row) => JSON.stringify(row)).join('\n'), 'id', 0))
       .toThrow(/eval-summary/);
+    expect(() => parseNativeEvidence([trial, { ...summary, evals: [{ ...summary.evals[0], hadExecutionErrors: 'false' }] }].map((row) => JSON.stringify(row)).join('\n'), 'id', 0))
+      .toThrow(/eval-summary/);
   });
 });
 
