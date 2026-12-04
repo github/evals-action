@@ -177,13 +177,15 @@ export function parseNativeEvidence(text: string, runId: string, exitCode: numbe
     throw new NativeError('native-run-summary-missing', 'evidence');
   }
   if (rows.some((row) => row.runId !== runId) || typeof summary.passed !== 'boolean' ||
-      typeof summary.hadExecutionErrors !== 'boolean' || !Array.isArray(summary.evals) || summary.evals.length > 1000) {
+      typeof summary.hadExecutionErrors !== 'boolean' ||
+      (summary.hadGradingErrors !== undefined && typeof summary.hadGradingErrors !== 'boolean') ||
+      !Array.isArray(summary.evals) || summary.evals.length > 1000) {
     throw new NativeError('native-evidence-identity-or-schema-mismatch', 'evidence');
   }
   const trials = rows.slice(0, -1);
   const itemIds = new Set<string>();
   const buckets = new Map<string, BucketAccumulator>();
-  let executionErrors = summary.hadExecutionErrors;
+  let executionErrors = summary.hadExecutionErrors || summary.hadGradingErrors === true;
   for (const trial of trials) {
     if (trial.type !== 'trial-result' || typeof trial.itemId !== 'string' || itemIds.has(trial.itemId) ||
         typeof trial.evalFilePath !== 'string' || typeof trial.variant !== 'string' || typeof trial.stimulus !== 'string' ||
@@ -248,7 +250,8 @@ export function parseNativeEvidence(text: string, runId: string, exitCode: numbe
           while (pending.length) {
             const grade = object(pending.pop());
             if (typeof grade.passed !== 'boolean' || typeof grade.score !== 'number' || !Number.isFinite(grade.score) ||
-                (grade.status !== undefined && grade.status !== 'success' && grade.status !== 'error')) throw new Error('Invalid native grade.');
+                (grade.status !== undefined && grade.status !== 'success' && grade.status !== 'error') ||
+                (grade.mustPass !== undefined && typeof grade.mustPass !== 'boolean')) throw new Error('Invalid native grade.');
             if (grade.status === 'error') executionErrors = true;
             if (grade.details !== undefined) {
               if (!Array.isArray(grade.details)) throw new Error('Invalid native grade details.');
@@ -268,9 +271,13 @@ export function parseNativeEvidence(text: string, runId: string, exitCode: numbe
     let group: Record<string, unknown>;
     try { group = object(raw); } catch { throw new NativeError('invalid-native-eval-summary', 'evidence'); }
     if (typeof group.evalFilePath !== 'string' || typeof group.variant !== 'string' ||
-        typeof group.passed !== 'boolean' || typeof group.scoringApplied !== 'boolean' ||
+        typeof group.passed !== 'boolean' ||
+        (group.scoringApplied !== undefined && typeof group.scoringApplied !== 'boolean') ||
+        (group.hadExecutionErrors !== undefined && typeof group.hadExecutionErrors !== 'boolean') ||
+        (group.hadGradingErrors !== undefined && typeof group.hadGradingErrors !== 'boolean') ||
         (group.model !== undefined && typeof group.model !== 'string')) throw new NativeError('invalid-native-eval-summary', 'evidence');
-    if (group.scoringApplied && (typeof group.overallScore !== 'number' || !Number.isFinite(group.overallScore) ||
+    const scoringApplied = group.scoringApplied === true;
+    if (scoringApplied && (typeof group.overallScore !== 'number' || !Number.isFinite(group.overallScore) ||
         group.overallScore < 0 || group.overallScore > 1 ||
         typeof group.threshold !== 'number' || !Number.isFinite(group.threshold) || group.threshold < 0 || group.threshold > 1)) {
       throw new NativeError('invalid-native-scoring-evidence', 'evidence');
@@ -285,7 +292,7 @@ export function parseNativeEvidence(text: string, runId: string, exitCode: numbe
     if (stimuliRun !== bucket.stimuli.size || skipped !== bucket.skipped || stimuliRun + skipped > stimuliTotal) {
       throw new NativeError('inconsistent-native-counts', 'evidence');
     }
-    if (group.error !== undefined) executionErrors = true;
+    if (group.error !== undefined || group.hadExecutionErrors === true || group.hadGradingErrors === true) executionErrors = true;
     const name = bucket.name ?? basename(group.evalFilePath);
     if (!name || name.length > 256 || /[\r\n]/.test(name)) throw new NativeError('invalid-native-eval-name', 'evidence');
     const model = typeof group.model === 'string' && group.model.length > 0 && group.model.length <= 128 && !/[\r\n]/.test(group.model)
@@ -310,7 +317,7 @@ export function parseNativeEvidence(text: string, runId: string, exitCode: numbe
       stimuliRun,
       stimuliTotal,
       skipped,
-      ...(bucket.trials > 0 && group.scoringApplied ? { overallScore: group.overallScore as number, threshold: group.threshold as number } : {}),
+      ...(bucket.trials > 0 && scoringApplied ? { overallScore: group.overallScore as number, threshold: group.threshold as number } : {}),
       ...(groupTurns !== undefined ? { turns: groupTurns } : {}),
       ...(groupDurationMs !== undefined ? { durationMs: groupDurationMs } : {}),
       ...(groupTokens !== undefined ? { tokens: groupTokens } : {}),

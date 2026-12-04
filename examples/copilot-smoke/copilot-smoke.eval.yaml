@@ -8,8 +8,6 @@ defaults:
 agent_environment:
   skills:
     - ./skills/evals-action-smoke
-scoring:
-  threshold: 1
 stimuli:
   - name: invokes-the-example-skill
     prompt: |

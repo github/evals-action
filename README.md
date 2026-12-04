@@ -424,7 +424,7 @@ failure also fails the Action without rewriting its native outcome output.
 Lint success is `validated`, not an eval pass. A fully evidenced empty run with
 exit zero warns and reports `not-run`: nonblocking but **not a pass**. Ambiguous
 empty discovery with nonzero exit or missing JSONL remains an error. Ungraded
-trials and weighted thresholds retain Vally's native semantics.
+trials and native verdict rules retain Vally's native semantics.
 A passing check doesn't guarantee the AI will get it right every time.
 
 | Output | Meaning |

@@ -349,6 +349,89 @@ describe('native evidence projection', () => {
       trial1, trial2, { ...summary, evals: [{ ...summary.evals[0], overallScore: 1.5 }] },
     ].map((row) => JSON.stringify(row)).join('\n'), 'id', 0)).toThrow(/scoring-evidence/);
   });
+  it('handles Vally 0.22 must-pass JSONL without overallScore/threshold, with advisory mustPass details, and hadGradingErrors', () => {
+    const trial = {
+      type: 'trial-result', runId: 'id', itemId: 'item-1', evalFilePath: '/private/eval.yaml',
+      evalName: 'must-pass-eval', variant: 'default', model: 'gpt-4o', stimulus: 'case-1', status: 'success',
+      durationMs: 95,
+      gradeResult: {
+        name: 'trajectory-grade', kind: 'code', passed: true, score: 1, evidence: '1/2 graders passed',
+        details: [
+          { name: 'required-check', kind: 'code', passed: true, score: 1, evidence: 'ok' },
+          { name: 'advisory-check', kind: 'code', mustPass: false, passed: false, score: 0, evidence: 'advisory miss' },
+        ],
+      },
+      trajectory: { id: 't1', output: 'ok', metrics: { turnCount: 2, tokenUsage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 } } },
+    };
+    const summary = {
+      type: 'run-summary', runId: 'id', passed: true, hadExecutionErrors: false, hadGradingErrors: false,
+      evals: [{
+        name: 'must-pass-eval', evalFilePath: '/private/eval.yaml', variant: 'default', model: 'gpt-4o',
+        passed: true, hadExecutionErrors: false, hadGradingErrors: false, scoringApplied: false,
+        stimuliRun: 1, stimuliTotal: 1, durationMs: 95,
+      }],
+    };
+    const parsed = parseNativeEvidence([trial, summary].map((row) => JSON.stringify(row)).join('\n'), 'id', 0);
+    expect(parsed).toMatchObject({
+      outcome: 'passed', executed: 1, passed: 1, failed: 0,
+      turns: 2, durationMs: 95, tokens: { input: 100, output: 50, total: 150 },
+    });
+    expect(parsed.groups?.[0]?.overallScore).toBeUndefined();
+    expect(parsed.groups?.[0]?.threshold).toBeUndefined();
+
+    // Omitting scoringApplied altogether behaves the same as scoringApplied: false.
+    const { scoringApplied: _omitted, ...evalWithoutScoringFlag } = summary.evals[0]!;
+    const withoutFlag = parseNativeEvidence([
+      trial, { ...summary, evals: [evalWithoutScoringFlag] },
+    ].map((row) => JSON.stringify(row)).join('\n'), 'id', 0);
+    expect(withoutFlag).toMatchObject({ outcome: 'passed', executed: 1, passed: 1, failed: 0 });
+    expect(withoutFlag.groups?.[0]?.overallScore).toBeUndefined();
+
+    // Top-level or per-group grading/execution errors fail closed as execution errors.
+    expect(parseNativeEvidence([
+      trial, { ...summary, hadGradingErrors: true },
+    ].map((row) => JSON.stringify(row)).join('\n'), 'id', 1)).toMatchObject({
+      outcome: 'error', category: 'execution', code: 'native-execution-error',
+    });
+    expect(parseNativeEvidence([
+      trial, { ...summary, evals: [{ ...summary.evals[0], hadGradingErrors: true }] },
+    ].map((row) => JSON.stringify(row)).join('\n'), 'id', 1)).toMatchObject({
+      outcome: 'error', category: 'execution', code: 'native-execution-error',
+    });
+    expect(parseNativeEvidence([
+      trial, { ...summary, evals: [{ ...summary.evals[0], hadExecutionErrors: true }] },
+    ].map((row) => JSON.stringify(row)).join('\n'), 'id', 1)).toMatchObject({
+      outcome: 'error', category: 'execution', code: 'native-execution-error',
+    });
+
+    // Operational error on an advisory detail still counts as an execution error.
+    const advisoryErrorTrial = {
+      ...trial,
+      gradeResult: {
+        ...trial.gradeResult,
+        details: [
+          trial.gradeResult.details[0],
+          { name: 'advisory-check', kind: 'code', mustPass: false, status: 'error', passed: false, score: 0, evidence: 'crashed' },
+        ],
+      },
+    };
+    expect(parseNativeEvidence([advisoryErrorTrial, summary].map((row) => JSON.stringify(row)).join('\n'), 'id', 1))
+      .toMatchObject({ outcome: 'error', category: 'execution', code: 'native-execution-error' });
+
+    // Malformed boolean fields are rejected.
+    const badMustPassTrial = {
+      ...trial,
+      gradeResult: { ...trial.gradeResult, details: [{ name: 'bad', passed: true, score: 1, mustPass: 'no' }] },
+    };
+    expect(() => parseNativeEvidence([badMustPassTrial, summary].map((row) => JSON.stringify(row)).join('\n'), 'id', 0))
+      .toThrow(/malformed/);
+    expect(() => parseNativeEvidence([trial, { ...summary, hadGradingErrors: 'yes' }].map((row) => JSON.stringify(row)).join('\n'), 'id', 0))
+      .toThrow(/schema-mismatch/);
+    expect(() => parseNativeEvidence([trial, { ...summary, evals: [{ ...summary.evals[0], scoringApplied: 'false' }] }].map((row) => JSON.stringify(row)).join('\n'), 'id', 0))
+      .toThrow(/eval-summary/);
+    expect(() => parseNativeEvidence([trial, { ...summary, evals: [{ ...summary.evals[0], hadGradingErrors: 'false' }] }].map((row) => JSON.stringify(row)).join('\n'), 'id', 0))
+      .toThrow(/eval-summary/);
+  });
 });
 
 async function nativeFixture() {
@@ -383,7 +466,7 @@ describe('real Vally CLI, built-in mock executor, no models', () => {
     const invalid = await runNative(inputs({ command: 'lint', 'eval-paths': 'pass.eval.yaml', suite: 'smoke', tags: 'cost=free' }), fixture.engine, fixture.project, fixture.output, env);
     expect(invalid.result).toMatchObject({ outcome: 'error', code: 'native-lint-failed' });
   }, NATIVE_TEST_TIMEOUT_MS);
-  it('runs an actual suite and respects native weighted thresholds instead of all-graders-pass rules', async () => {
+  it('runs an actual suite under must-pass grading without deprecated scoring fields', async () => {
     const fixture = await nativeFixture();
     const selected = inputs({ 'eval-paths': '', suite: 'smoke', runs: '2', model: 'one,two' });
     const env = nativeEnvironment(selected, fixture.source, fixture.root, '');
@@ -393,7 +476,8 @@ describe('real Vally CLI, built-in mock executor, no models', () => {
     expect(actual.result.groups?.map((group) => group.name)).toEqual(['deterministic-pass', 'deterministic-pass']);
     expect(actual.result.groups?.map((group) => group.model)).toEqual(['one', 'two']);
     for (const group of actual.result.groups ?? []) {
-      expect(group).toMatchObject({ overallScore: 0.5, threshold: 0.5 });
+      expect(group.overallScore).toBeUndefined();
+      expect(group.threshold).toBeUndefined();
       expect(group.turns).toEqual(expect.any(Number));
       expect(group.durationMs).toEqual(expect.any(Number));
       expect(group.durationMs!).toBeGreaterThanOrEqual(0);
