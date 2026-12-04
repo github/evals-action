@@ -118,7 +118,10 @@ export function renderQualitySection(
   heading: string, groups: readonly ReportGroup[], maxGroups = 25, maxBytes = 16_000,
 ): string {
   if (maxBytes <= 0 || groups.length === 0) return '';
-  const header = `${heading}\n\n| Eval | Model | Verdict | Score | Turns | Duration | Tokens |\n| --- | --- | --- | --- | --- | --- | --- |\n`;
+  const hasScore = groups.some((group) => group.overallScore !== undefined);
+  const header = hasScore
+    ? `${heading}\n\n| Eval | Model | Verdict | Score | Turns | Duration | Tokens |\n| --- | --- | --- | --- | --- | --- | --- |\n`
+    : `${heading}\n\n| Eval | Model | Verdict | Turns | Duration | Tokens |\n| --- | --- | --- | --- | --- | --- |\n`;
   const footer = '\n\nFurther groups are available in the structured artifact.';
   const footerBytes = Buffer.byteLength(footer, 'utf8');
   const limit = Math.min(groups.length, maxGroups);
@@ -129,7 +132,14 @@ export function renderQualitySection(
     const groupName = escapeMarkdown(group.name ?? group.identity.slice(0, 12));
     const modelName = group.model ? escapeMarkdown(group.model) : '-';
     const verdict = group.trials === 0 ? 'not-run' : group.passed ? 'passed' : 'failed';
-    const row = `| ${groupName} | ${modelName} | ${verdict} | ${formatScore(group.overallScore, group.threshold)} | ${group.turns === undefined ? '-' : String(group.turns)} | ${formatDuration(group.durationMs)} | ${formatTokens(group.tokens)} |`;
+    const cells = [
+      groupName, modelName, verdict,
+      ...(hasScore ? [formatScore(group.overallScore, group.threshold)] : []),
+      group.turns === undefined ? '-' : String(group.turns),
+      formatDuration(group.durationMs),
+      formatTokens(group.tokens),
+    ];
+    const row = `| ${cells.join(' | ')} |`;
     const rowBytes = Buffer.byteLength((rows.length ? '\n' : '') + row, 'utf8');
     const needsFooterAfterRow = index + 1 < groups.length;
     if (usedBytes + rowBytes + (needsFooterAfterRow ? footerBytes : 0) > maxBytes) break;
@@ -409,7 +419,11 @@ export function renderComparisonSection(
     `| Tokens | ${formatTokens(baseline.tokens)} | ${formatTokens(candidate.tokens)} | ${workloadsMatch ? formatTokenDelta(baseline.tokens, candidate.tokens) : '-'} |`;
   if (Buffer.byteLength(summaryTable, 'utf8') > maxBytes) return '';
   if (!hasBothGroups || (baseGroups.length === 0 && candGroups.length === 0)) return summaryTable;
-  const groupHeader = '\n\n| Eval | Baseline | Candidate | Score Delta | Turns Delta | Duration Delta | Token Delta | Transition |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n';
+  const hasScore = baseGroups.some((group) => group.overallScore !== undefined) ||
+    candGroups.some((group) => group.overallScore !== undefined);
+  const groupHeader = hasScore
+    ? '\n\n| Eval | Baseline | Candidate | Score Delta | Turns Delta | Duration Delta | Token Delta | Transition |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n'
+    : '\n\n| Eval | Baseline | Candidate | Turns Delta | Duration Delta | Token Delta | Transition |\n| --- | --- | --- | --- | --- | --- | --- |\n';
   const footer = '\n\nFurther groups are available in the structured artifact.';
   const footerBytes = Buffer.byteLength(footer, 'utf8');
   let usedBytes = Buffer.byteLength(summaryTable + groupHeader, 'utf8');
@@ -422,7 +436,15 @@ export function renderComparisonSection(
     const candGroup = candMap.get(key);
     const displayName = escapeMarkdown((candGroup ?? baseGroup)!.name ?? (candGroup ?? baseGroup)!.identity.slice(0, 12));
     const sameTrials = baseGroup !== undefined && candGroup !== undefined && baseGroup.trials === candGroup.trials;
-    const row = `| ${displayName} | ${formatGroupCell(baseGroup)} | ${formatGroupCell(candGroup)} | ${formatScoreDelta(baseGroup?.overallScore, candGroup?.overallScore)} | ${sameTrials ? formatSignedCount(baseGroup?.turns, candGroup?.turns) : '-'} | ${sameTrials ? formatDurationDelta(baseGroup?.durationMs, candGroup?.durationMs) : '-'} | ${sameTrials ? formatTokenDelta(baseGroup?.tokens, candGroup?.tokens) : '-'} | ${classifyGroupTransition(baseGroup, candGroup)} |`;
+    const cells = [
+      displayName, formatGroupCell(baseGroup), formatGroupCell(candGroup),
+      ...(hasScore ? [formatScoreDelta(baseGroup?.overallScore, candGroup?.overallScore)] : []),
+      sameTrials ? formatSignedCount(baseGroup?.turns, candGroup?.turns) : '-',
+      sameTrials ? formatDurationDelta(baseGroup?.durationMs, candGroup?.durationMs) : '-',
+      sameTrials ? formatTokenDelta(baseGroup?.tokens, candGroup?.tokens) : '-',
+      classifyGroupTransition(baseGroup, candGroup),
+    ];
+    const row = `| ${cells.join(' | ')} |`;
     const rowBytes = Buffer.byteLength((rows.length ? '\n' : '') + row, 'utf8');
     const needsFooterAfterRow = index + 1 < keys.length;
     if (usedBytes + rowBytes + (needsFooterAfterRow ? footerBytes : 0) > maxBytes) break;

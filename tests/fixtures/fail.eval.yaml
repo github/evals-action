@@ -9,7 +9,3 @@ stimuli:
       - type: output-contains
         config:
           substring: intentionally-absent
-scoring:
-  weights:
-    output-contains: 1
-  threshold: 1

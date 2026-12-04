@@ -590,6 +590,61 @@ describe('minimal presentation projections', () => {
     expect(rowOverflowBudget).toContain('| Outcome | failed | passed | fixed |');
     expect(rowOverflowBudget).not.toContain('| pr-description |');
   });
+  it('omits Score and Score Delta columns when Vally 0.22 must-pass reports omit overallScore/threshold', () => {
+    const expectation = {
+      reportId: 'evals', repository: 'o/r', workflowRunId: 100,
+      workflowRunAttempt: 1, revision: 'a'.repeat(40),
+    };
+    const baseline = report({
+      reportId: 'evals-baseline',
+      outcome: 'failed', executed: 2, passed: 0, failed: 1,
+      turns: 8, durationMs: 38_523,
+      tokens: { input: 71_752, output: 1_447, total: 73_199 },
+      groups: [{
+        identity: 'c'.repeat(64), name: 'must-pass-eval', model: 'gpt-4o', passed: false,
+        trials: 2, stimuliRun: 2, stimuliTotal: 2, skipped: 0,
+        turns: 8, durationMs: 38_523,
+        tokens: { input: 71_752, output: 1_447, total: 73_199 },
+      }],
+    });
+    const candidate = report({
+      outcome: 'passed', executed: 2, passed: 1, failed: 0,
+      turns: 6, durationMs: 34_122,
+      tokens: { input: 72_017, output: 991, total: 73_008 },
+      groups: [{
+        identity: 'c'.repeat(64), name: 'must-pass-eval', model: 'gpt-4o', passed: true,
+        trials: 2, stimuliRun: 2, stimuliTotal: 2, skipped: 0,
+        turns: 6, durationMs: 34_122,
+        tokens: { input: 72_017, output: 991, total: 73_008 },
+      }],
+    });
+    expect(parseStructuredReport(structuredReport(candidate), expectation)).toEqual(candidate);
+    const summary = renderSummary(candidate, baseline);
+    expect(summary).toContain('| Eval | Model | Verdict | Turns | Duration | Tokens |');
+    expect(summary).toContain('| must-pass-eval | gpt-4o | passed | 6 | 34122ms | 73008 tokens (72017 in / 991 out) |');
+    expect(summary).not.toContain('| Score |');
+    expect(summary).toContain('| Eval | Baseline | Candidate | Turns Delta | Duration Delta | Token Delta | Transition |');
+    expect(summary).toContain('| must-pass-eval | failed | passed | -2 | -4401ms (-11.4%) | -191 tokens (-0.3%; out: -456 / -31.5%) | fixed |');
+    expect(summary).not.toContain('| Score Delta |');
+
+    const prBody = renderReport(candidate, {
+      runUrl: 'https://github.com/o/r/actions/runs/100',
+      artifactId: 123,
+      baseline: { report: baseline, artifactId: 125 },
+    });
+    expect(prBody).toContain('# Evals: ✅ Ship (passed)');
+    expect(prBody).toContain('| **must-pass-eval** | ✅ **Ship** | Fixed failing eval · -31.5% output tokens (-456) · -11.4% duration |');
+    expect(prBody).not.toContain('score ');
+
+    // Mixed scored baseline (<=0.21) vs scoreless candidate (0.22) keeps Score Delta column and renders '-' safely.
+    const scoredBaseline = report({
+      ...baseline,
+      groups: [{ ...baseline.groups![0]!, overallScore: 0.75, threshold: 0.8 }],
+    });
+    const mixedComparison = renderComparisonSection('### Compare', scoredBaseline, candidate);
+    expect(mixedComparison).toContain('| Eval | Baseline | Candidate | Score Delta | Turns Delta | Duration Delta | Token Delta | Transition |');
+    expect(mixedComparison).toContain('| must-pass-eval | failed (0.75) | passed | - | -2 | -4401ms (-11.4%) | -191 tokens (-0.3%; out: -456 / -31.5%) | fixed |');
+  });
 });
 
 describe('sticky report ordering policy (network integration pending)', () => {
