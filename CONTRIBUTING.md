@@ -77,12 +77,14 @@ The version-bound protobuf runtime source headers retain the Google and
 protobuf.js BSD terms alongside the package's Apache license, rather than
 treating one license file as evidence for every declared component.
 
-Entries marked `missing-license-text` are unresolved public-release blockers,
-not approved exceptions. A passing build or packaging test does not clear them.
-Obtain authoritative terms and release-owner disposition; do not infer a
-license from a dependency's parent, another distributor, or a package name.
-The packaging regression records the current three gaps so dependency changes
-require an explicit reassessment.
+New entries marked `missing-license-text` remain stable-release blockers until
+resolved with authoritative terms or an explicit release-owner disposition. A
+passing build does not clear them; do not infer a license from a dependency's
+parent, another distributor, or a package name. The three transitive gaps
+(`binary@0.3.0`, `buffers@0.1.1`, `chainsaw@0.1.0`) were accepted as non-blocking
+by the release owner in `#11` and are recorded as version-bound dispositions in
+`tooling/release.mjs`. The packaging regression records those exact three
+entries so any dependency change requires an explicit reassessment.
 
 Use strict TypeScript, argument-array process invocation, and exact dependencies.
 Use `actions/checkout@v7`; other third-party Actions remain SHA-pinned.
@@ -122,7 +124,8 @@ The [`Release` workflow](.github/workflows/release.yml) publishes the current
   and `dry_run` (default `true`). Use them for minor and major versions.
 
 The verify job refuses other dispatch refs and stable releases while
-`dist/bundled-dependencies.json` lists `missing-license-text` entries. It then
+`dist/bundled-dependencies.json` lists unaccepted `missing-license-text` entries
+(entries outside the version-bound dispositions in `tooling/release.mjs`). It then
 requires a successful `Model-free CI` push run on the exact `main` commit and
 reruns `pnpm check` with a clean-tree check. If CI has not yet succeeded on the
 head, an automatic run skips; that CI run's completion triggers the next check.

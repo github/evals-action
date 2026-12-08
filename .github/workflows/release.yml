@@ -15,7 +15,7 @@ on:
         type: choice
         options: [patch, minor, major]
       prerelease:
-        description: Publish as a prerelease (required while bundled license text is unresolved)
+        description: Publish as a prerelease (required when unaccepted missing-license-text entries remain)
         required: true
         default: true
         type: boolean
