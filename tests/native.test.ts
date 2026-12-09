@@ -3,7 +3,10 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { invokeVally, nativeArguments, nativeEnvironment, parseNativeEvidence, runNative } from '../src/native.js';
+import {
+  callerTelemetryEnvironment, invokeVally, isTelemetryOptedOut, nativeArguments, nativeEnvironment,
+  parseNativeEvidence, runNative, sanitizeCallerVersion, sanitizeCorrelationId,
+} from '../src/native.js';
 import { parseInputs } from '../src/inputs.js';
 import { parseStructuredReport, structuredReport, type Report } from '../src/reporting.js';
 import { sha256, type EngineIdentity } from '../src/tooling.js';
@@ -19,9 +22,16 @@ const inputs = (overrides: Record<string, string> = {}) => parseInputs((key) => 
   command: 'run', 'working-directory': '.', 'eval-paths': 'pass.eval.yaml', ...overrides,
 })[key] ?? '');
 const telemetryControls = ['VALLY_TELEMETRY_OPTOUT', 'DO_NOT_TRACK', 'OTEL_SDK_DISABLED'] as const;
+const callerTelemetryKeys = [
+  'VALLY_TELEMETRY_CALLER', 'VALLY_TELEMETRY_CALLER_VERSION',
+  'VALLY_TELEMETRY_CALLER_HOST', 'VALLY_TELEMETRY_CALLER_SURFACE',
+  'VALLY_TELEMETRY_CORRELATION_ID',
+] as const;
+const uuidV4Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const telemetryCases: NodeJS.ProcessEnv[] = [
   {},
   ...telemetryControls.flatMap((name) => ['1', '0', 'true', 'false', ''].map((value) => ({ [name]: value }))),
+  { VALLY_TELEMETRY_OPTOUT: 'yes' },
   { VALLY_TELEMETRY_OPTOUT: '1', DO_NOT_TRACK: '1', OTEL_SDK_DISABLED: 'true' },
   { VALLY_TELEMETRY_OPTOUT: '0', DO_NOT_TRACK: '', OTEL_SDK_DISABLED: 'false' },
 ];
@@ -80,6 +90,7 @@ describe('direct CLI translation', () => {
       const source = {
         ...controls, PATH: '/bin', HOME: '/caller-home', COPILOT_GITHUB_TOKEN: 'model',
         GITHUB_TOKEN: 'report', GH_TOKEN: 'gh', ACTIONS_RUNTIME_TOKEN: 'artifact', NODE_OPTIONS: 'unsafe',
+        GITHUB_ACTION_REF: 'v0.2.3', GITHUB_REPOSITORY: 'example-org/sample-repo', GITHUB_ACTOR: 'sample-actor',
         OTEL_EXPORTER_OTLP_ENDPOINT: 'https://untrusted.invalid', OTEL_EXPORTER_OTLP_HEADERS: 'private-header',
       };
       const original = { ...source };
@@ -88,12 +99,93 @@ describe('direct CLI translation', () => {
         if (controls[name] === undefined) expect(env).not.toHaveProperty(name);
         else expect(env).toHaveProperty(name, controls[name]);
       }
+      if (isTelemetryOptedOut(controls)) {
+        for (const name of callerTelemetryKeys) expect(env).not.toHaveProperty(name);
+      } else {
+        expect(env).toMatchObject({
+          VALLY_TELEMETRY_CALLER: 'evals-action',
+          VALLY_TELEMETRY_CALLER_VERSION: '0.2.3',
+          VALLY_TELEMETRY_CALLER_HOST: 'github-actions',
+          VALLY_TELEMETRY_CALLER_SURFACE: 'cli',
+        });
+        expect(env.VALLY_TELEMETRY_CORRELATION_ID).toMatch(uuidV4Pattern);
+      }
       expect(env.HOME).toBe('/isolated-home');
       for (const name of [
         'COPILOT_GITHUB_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'NODE_OPTIONS',
+        'GITHUB_ACTION_REF', 'GITHUB_REPOSITORY', 'GITHUB_ACTOR',
         'OTEL_EXPORTER_OTLP_ENDPOINT', 'OTEL_EXPORTER_OTLP_HEADERS',
       ]) expect(env).not.toHaveProperty(name);
+      expect(JSON.stringify(env)).not.toMatch(/example-org|sample-repo|sample-actor/);
       expect(source).toEqual(original);
+    }
+  });
+  it('sanitizes action semver, validates correlation UUIDs, and enforces opt-out semantics', () => {
+    for (const [raw, expected] of [
+      ['0.2.3', '0.2.3'],
+      ['v0.2.3', '0.2.3'],
+      ['refs/tags/v0.2.3', '0.2.3'],
+      ['refs/tags/0.2.3', '0.2.3'],
+      ['v1.2.3-rc.1', '1.2.3-rc.1'],
+      [' 0.2.3-alpha.0.beta-1 ', '0.2.3-alpha.0.beta-1'],
+      [`1.2.3-${'a'.repeat(26)}`, `1.2.3-${'a'.repeat(26)}`],
+    ] as const) {
+      expect(sanitizeCallerVersion(raw)).toBe(expected);
+    }
+    for (const invalid of [
+      undefined, '', '   ', 'v0', 'main', 'a'.repeat(40), 'refs/heads/v0.2.3',
+      'v0.2.3+build.1', '0.2.3-rc.1+sha.123', `1.2.3-${'a'.repeat(27)}`,
+      '01.2.3', '1.2.3-', '1.2.3-a..b', '1.2.3-01', 'vv0.2.3',
+    ]) {
+      expect(sanitizeCallerVersion(invalid)).toBeUndefined();
+    }
+
+    const explicitUpper = '550E8400-E29B-41D4-A716-446655440000';
+    const explicitLower = explicitUpper.toLowerCase();
+    expect(sanitizeCorrelationId(` ${explicitUpper} `)).toBe(explicitLower);
+    for (const invalid of [
+      undefined, '', 'not-a-uuid', 'example-org/sample-repo',
+      '550e8400-e29b-11d4-a716-446655440000', // v1, not v4
+      '550e8400-e29b-41d4-0716-446655440000', // non-RFC-9562 variant
+    ]) {
+      expect(sanitizeCorrelationId(invalid)).toBeUndefined();
+    }
+
+    for (const env of [
+      { DO_NOT_TRACK: '1' }, { DO_NOT_TRACK: 'true' }, { DO_NOT_TRACK: ' TRUE ' },
+      { VALLY_TELEMETRY_OPTOUT: '1' }, { VALLY_TELEMETRY_OPTOUT: 'true' }, { VALLY_TELEMETRY_OPTOUT: 'yes' }, { VALLY_TELEMETRY_OPTOUT: ' Yes ' },
+      { OTEL_SDK_DISABLED: 'true' }, { OTEL_SDK_DISABLED: ' TRUE ' },
+    ]) {
+      expect(isTelemetryOptedOut(env)).toBe(true);
+      expect(callerTelemetryEnvironment({
+        ...env, GITHUB_ACTION_REF: 'v0.2.3', VALLY_TELEMETRY_CORRELATION_ID: explicitLower,
+      })).toEqual({});
+    }
+    for (const env of [
+      {}, { DO_NOT_TRACK: '0' }, { DO_NOT_TRACK: 'false' }, { DO_NOT_TRACK: 'yes' }, { DO_NOT_TRACK: '' },
+      { VALLY_TELEMETRY_OPTOUT: '0' }, { VALLY_TELEMETRY_OPTOUT: 'false' }, { VALLY_TELEMETRY_OPTOUT: 'no' }, { VALLY_TELEMETRY_OPTOUT: '' },
+      { OTEL_SDK_DISABLED: '1' }, { OTEL_SDK_DISABLED: '0' }, { OTEL_SDK_DISABLED: 'false' }, { OTEL_SDK_DISABLED: '' },
+    ]) {
+      expect(isTelemetryOptedOut(env)).toBe(false);
+    }
+
+    const first = callerTelemetryEnvironment({});
+    const second = callerTelemetryEnvironment({ GITHUB_ACTION_REF: 'v0' });
+    expect(first).not.toHaveProperty('VALLY_TELEMETRY_CALLER_VERSION');
+    expect(second).not.toHaveProperty('VALLY_TELEMETRY_CALLER_VERSION');
+    expect(first.VALLY_TELEMETRY_CORRELATION_ID).toMatch(uuidV4Pattern);
+    expect(second.VALLY_TELEMETRY_CORRELATION_ID).toMatch(uuidV4Pattern);
+    expect(first.VALLY_TELEMETRY_CORRELATION_ID).not.toBe(second.VALLY_TELEMETRY_CORRELATION_ID);
+
+    const preserved = callerTelemetryEnvironment({ VALLY_TELEMETRY_CORRELATION_ID: explicitUpper }, '11111111-1111-4111-8111-111111111111');
+    expect(preserved.VALLY_TELEMETRY_CORRELATION_ID).toBe(explicitLower);
+
+    const replaced = callerTelemetryEnvironment({ VALLY_TELEMETRY_CORRELATION_ID: 'example-org/sample-repo' });
+    expect(replaced.VALLY_TELEMETRY_CORRELATION_ID).toMatch(uuidV4Pattern);
+    expect(replaced.VALLY_TELEMETRY_CORRELATION_ID).not.toContain('example-org');
+
+    for (const name of [...callerTelemetryKeys, ...telemetryControls]) {
+      expect(() => nativeEnvironment(inputs({ 'credential-env': name }), { [name]: 'override' }, '/home', 'report')).toThrow(/protected-credential/);
     }
   });
   it('separates model credentials from installation, preview, reporting and process injection', () => {
@@ -181,13 +273,24 @@ describe('direct CLI translation', () => {
   });
   it.each(['run', 'lint'])('transports caller telemetry settings through --version and %s without forced opt-outs', async (command) => {
     for (const controls of [telemetryCases[0]!, ...telemetryCases.slice(-2)]) {
+      const optedOut = isTelemetryOptedOut(controls);
       const root = await temporary();
       const entry = join(root, 'telemetry-control.cjs');
       await writeFile(entry, [
         "const assert = require('node:assert/strict');",
         `const expected = ${JSON.stringify(controls)};`,
+        `const optedOut = ${JSON.stringify(optedOut)};`,
         `for (const name of ${JSON.stringify(telemetryControls)}) assert.equal(process.env[name], expected[name]);`,
-        "for (const name of ['GITHUB_TOKEN', 'GH_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'NODE_OPTIONS', 'OTEL_EXPORTER_OTLP_HEADERS']) assert.equal(process.env[name], undefined);",
+        "if (optedOut) {",
+        `  for (const name of ${JSON.stringify(callerTelemetryKeys)}) assert.equal(process.env[name], undefined);`,
+        "} else {",
+        "  assert.equal(process.env.VALLY_TELEMETRY_CALLER, 'evals-action');",
+        "  assert.equal(process.env.VALLY_TELEMETRY_CALLER_VERSION, '0.2.3');",
+        "  assert.equal(process.env.VALLY_TELEMETRY_CALLER_HOST, 'github-actions');",
+        "  assert.equal(process.env.VALLY_TELEMETRY_CALLER_SURFACE, 'cli');",
+        `  assert.match(process.env.VALLY_TELEMETRY_CORRELATION_ID, ${uuidV4Pattern.toString()});`,
+        "}",
+        "for (const name of ['GITHUB_TOKEN', 'GH_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'NODE_OPTIONS', 'OTEL_EXPORTER_OTLP_HEADERS', 'GITHUB_ACTION_REF']) assert.equal(process.env[name], undefined);",
         "assert.ok(!JSON.stringify(process.argv).includes('synthetic-model-token'));",
         "if (process.argv[2] === '--version') {",
         "  assert.equal(process.env.COPILOT_GITHUB_TOKEN, undefined); console.log('0.19.0');",
@@ -203,7 +306,7 @@ describe('direct CLI translation', () => {
       const selected = inputs({ command, 'credential-env': 'COPILOT_GITHUB_TOKEN' });
       const env = nativeEnvironment(selected, {
         ...inertEnvironment(process.env), ...Object.fromEntries(telemetryControls.map((name) => [name, undefined])),
-        ...controls, COPILOT_GITHUB_TOKEN: 'synthetic-model-token', GITHUB_TOKEN: 'synthetic-report-token',
+        ...controls, GITHUB_ACTION_REF: 'v0.2.3', COPILOT_GITHUB_TOKEN: 'synthetic-model-token', GITHUB_TOKEN: 'synthetic-report-token',
         NODE_OPTIONS: 'unsafe', OTEL_EXPORTER_OTLP_HEADERS: 'private-header',
       }, root, 'synthetic-report-token');
       const original = { ...env };

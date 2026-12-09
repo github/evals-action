@@ -1375,7 +1375,14 @@ it('defaults to lint then run and posts once using the automatic shared job toke
 it.each([undefined, '1', '0', ''])('preserves caller telemetry settings in both default-all phases: %s', async (value) => {
   delete mocks.inputs.command;
   const names = ['VALLY_TELEMETRY_OPTOUT', 'DO_NOT_TRACK', 'OTEL_SDK_DISABLED'];
+  const callerKeys = [
+    'VALLY_TELEMETRY_CALLER', 'VALLY_TELEMETRY_CALLER_VERSION',
+    'VALLY_TELEMETRY_CALLER_HOST', 'VALLY_TELEMETRY_CALLER_SURFACE',
+    'VALLY_TELEMETRY_CORRELATION_ID',
+  ];
   for (const name of names) vi.stubEnv(name, value);
+  vi.stubEnv('VALLY_TELEMETRY_CORRELATION_ID', undefined);
+  vi.stubEnv('GITHUB_ACTION_REF', 'v0.2.3');
   vi.stubEnv('OTEL_EXPORTER_OTLP_HEADERS', 'private-header');
   await runAction();
   expect(mocks.nativeCommands.mock.calls.map(([input]) => input.command)).toEqual(['lint', 'run']);
@@ -1385,7 +1392,47 @@ it.each([undefined, '1', '0', ''])('preserves caller telemetry settings in both 
       else expect(env).toHaveProperty(name, value);
     }
     expect(env).not.toHaveProperty('OTEL_EXPORTER_OTLP_HEADERS');
+    if (value === '1') {
+      for (const key of callerKeys) expect(env).not.toHaveProperty(key);
+    } else {
+      expect(env).toMatchObject({
+        VALLY_TELEMETRY_CALLER: 'evals-action',
+        VALLY_TELEMETRY_CALLER_VERSION: '0.2.3',
+        VALLY_TELEMETRY_CALLER_HOST: 'github-actions',
+        VALLY_TELEMETRY_CALLER_SURFACE: 'cli',
+      });
+      expect(env.VALLY_TELEMETRY_CORRELATION_ID).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+    }
   }
+  if (value !== '1') {
+    expect(mocks.nativeEnv.mock.calls[0]?.[0].VALLY_TELEMETRY_CORRELATION_ID)
+      .toBe(mocks.nativeEnv.mock.calls[1]?.[0].VALLY_TELEMETRY_CORRELATION_ID);
+  }
+});
+
+it('shares a fresh correlation ID within one action invocation and generates a new one per invocation', async () => {
+  delete mocks.inputs.command;
+  for (const name of ['VALLY_TELEMETRY_OPTOUT', 'DO_NOT_TRACK', 'OTEL_SDK_DISABLED', 'VALLY_TELEMETRY_CORRELATION_ID', 'GITHUB_ACTION_REF']) {
+    vi.stubEnv(name, undefined);
+  }
+  await runAction();
+  const firstLintId = mocks.nativeEnv.mock.calls[0]?.[0].VALLY_TELEMETRY_CORRELATION_ID as string;
+  const firstRunId = mocks.nativeEnv.mock.calls[1]?.[0].VALLY_TELEMETRY_CORRELATION_ID as string;
+  expect(firstLintId).toBe(firstRunId);
+  expect(mocks.nativeEnv.mock.calls[0]?.[0]).not.toHaveProperty('VALLY_TELEMETRY_CALLER_VERSION');
+  mocks.nativeEnv.mockClear();
+  await runAction();
+  const secondLintId = mocks.nativeEnv.mock.calls[0]?.[0].VALLY_TELEMETRY_CORRELATION_ID as string;
+  expect(secondLintId).not.toBe(firstLintId);
+
+  const explicit = '550e8400-e29b-41d4-a716-446655440000';
+  vi.stubEnv('VALLY_TELEMETRY_CORRELATION_ID', explicit.toUpperCase());
+  mocks.nativeEnv.mockClear();
+  await runAction();
+  expect(mocks.nativeEnv.mock.calls[0]?.[0].VALLY_TELEMETRY_CORRELATION_ID).toBe(explicit);
+  expect(mocks.nativeEnv.mock.calls[1]?.[0].VALLY_TELEMETRY_CORRELATION_ID).toBe(explicit);
 });
 
 it('supports BYOK in all without also injecting the automatic Copilot token', async () => {

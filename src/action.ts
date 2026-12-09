@@ -1,6 +1,7 @@
 import * as core from '@actions/core';
 import { DefaultArtifactClient } from '@actions/artifact';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -186,13 +187,14 @@ export async function runAction(): Promise<void> {
     nativeDirectory = await mkdtemp(join(requiredEnv('RUNNER_TEMP'), 'evals-native-'));
     const home = join(nativeDirectory, 'home');
     await mkdir(home, { mode: 0o700 });
+    const correlationId = randomUUID();
     const executionInputs: Inputs = allMode
       ? { ...inputs, command: 'run', overrides: { maxRetries: 0, ...inputs.overrides } }
       : inputs;
     // Validate selection and credentials before acquisition or lint effects.
     nativeArguments(executionInputs, cwd, nativeDirectory, 'selection-check');
     const env = nativeEnvironment(executionInputs, process.env, home, allMode ? '' : reportToken,
-      copilotToken || (allMode && inputs.credentialEnv.length === 0 ? githubToken : ''));
+      copilotToken || (allMode && inputs.credentialEnv.length === 0 ? githubToken : ''), correlationId);
     const tools = join(requiredEnv('RUNNER_TEMP'), `evals-tools-${sha256(JSON.stringify([
       requiredEnv('GITHUB_RUN_ID'), requiredEnv('GITHUB_RUN_ATTEMPT'), requiredEnv('GITHUB_JOB'),
     ]))}`);
@@ -214,7 +216,8 @@ export async function runAction(): Promise<void> {
     if (allMode) {
       const lintInputs: Inputs = { ...inputs, command: 'lint', evalPaths: [], tags: [], overrides: {}, credentialEnv: [] };
       delete lintInputs.suite;
-      const lint = await runNative(lintInputs, engine, cwd, nativeDirectory, nativeEnvironment(lintInputs, process.env, home, ''));
+      const lint = await runNative(lintInputs, engine, cwd, nativeDirectory,
+        nativeEnvironment(lintInputs, process.env, home, '', '', correlationId));
       nativeFiles.push(...lint.files);
       Object.assign(report, lint.result);
       if (report.outcome === 'validated') {
