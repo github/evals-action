@@ -26,7 +26,7 @@
     "yaml": "2.9.1"
   },
   "devDependencies": {
-    "@microsoft/vally-cli": "0.21.0",
+    "@microsoft/vally-cli": "0.22.0",
     "@types/node": "24.19.4",
     "@vitest/coverage-v8": "5.1.0",
     "esbuild": "0.28.2",

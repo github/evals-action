@@ -666,6 +666,52 @@ describe('real Vally CLI, built-in mock executor, no models', () => {
     expect(brokenGrader.result).toMatchObject({ outcome: 'error', category: 'execution', code: 'native-execution-error' });
     expect(brokenGrader.result).not.toHaveProperty('failed');
   }, NATIVE_TEST_TIMEOUT_MS);
+  it('passes advisory must_pass: false grader failures and fails closed on advisory grader errors in real Vally 0.22.0 CLI runs', async () => {
+    const fixture = await nativeFixture();
+    const env = nativeEnvironment(inputs(), fixture.source, fixture.root, '');
+    await writeFile(join(fixture.project, 'advisory.eval.yaml'), [
+      'name: advisory-pass',
+      'type: capability',
+      'defaults:',
+      '  executor: mock',
+      'stimuli:',
+      '  - name: greeting',
+      '    prompt: hello',
+      '    graders:',
+      '      - type: output-contains',
+      '        config:',
+      '          substring: hello',
+      '      - type: output-contains',
+      '        must_pass: false',
+      '        config:',
+      '          substring: intentionally-absent',
+      '',
+    ].join('\n'));
+    const advisoryPass = await runNative(inputs({ 'eval-paths': 'advisory.eval.yaml' }), fixture.engine, fixture.project, fixture.output, env);
+    expect(advisoryPass.result).toMatchObject({ outcome: 'passed', executed: 1, passed: 1, failed: 0 });
+    expect(advisoryPass.result.groups?.[0]?.overallScore).toBeUndefined();
+    expect(advisoryPass.result.groups?.[0]?.threshold).toBeUndefined();
+
+    await writeFile(join(fixture.project, 'advisory-error.eval.yaml'), [
+      'name: advisory-error',
+      'type: capability',
+      'defaults:',
+      '  executor: mock',
+      'stimuli:',
+      '  - name: greeting',
+      '    prompt: hello',
+      '    graders:',
+      '      - type: output-contains',
+      '        config:',
+      '          substring: hello',
+      '      - type: synthetic-error',
+      '        must_pass: false',
+      '',
+    ].join('\n'));
+    const advisoryError = await runNative(inputs({ 'eval-paths': 'advisory-error.eval.yaml' }), fixture.engine, fixture.project, fixture.output, env);
+    expect(advisoryError.result).toMatchObject({ outcome: 'error', category: 'execution', code: 'native-execution-error' });
+    expect(advisoryError.result).not.toHaveProperty('failed');
+  }, NATIVE_TEST_TIMEOUT_MS);
 });
 
 it('forwards cancellation to an owned model-free child and removes its process listeners', async () => {
