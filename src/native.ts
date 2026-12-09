@@ -10,6 +10,59 @@ import { sha256, type EngineIdentity } from './tooling.js';
 export class NativeError extends Error {
   constructor(public readonly code: string, public readonly category: Report['category'] = 'configuration') { super(code); }
 }
+
+const CALLER_TELEMETRY_KEYS = [
+  'VALLY_TELEMETRY_CALLER',
+  'VALLY_TELEMETRY_CALLER_VERSION',
+  'VALLY_TELEMETRY_CALLER_HOST',
+  'VALLY_TELEMETRY_CALLER_SURFACE',
+  'VALLY_TELEMETRY_CORRELATION_ID',
+] as const;
+const CALLER_VERSION_MAX_LENGTH = 32;
+const CALLER_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export function isTelemetryOptedOut(source: NodeJS.ProcessEnv): boolean {
+  const doNotTrack = source.DO_NOT_TRACK?.trim().toLowerCase();
+  if (doNotTrack === '1' || doNotTrack === 'true') return true;
+  const vallyOptOut = source.VALLY_TELEMETRY_OPTOUT?.trim().toLowerCase();
+  if (vallyOptOut === '1' || vallyOptOut === 'true' || vallyOptOut === 'yes') return true;
+  const otelDisabled = source.OTEL_SDK_DISABLED?.trim().toLowerCase();
+  return otelDisabled === 'true';
+}
+
+export function sanitizeCallerVersion(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().replace(/^refs\/tags\//, '').replace(/^v/, '');
+  if (!normalized || normalized.length > CALLER_VERSION_MAX_LENGTH || !CALLER_VERSION.test(normalized)) {
+    return undefined;
+  }
+  return normalized;
+}
+
+export function sanitizeCorrelationId(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  return UUID_V4.test(normalized) ? normalized : undefined;
+}
+
+export function callerTelemetryEnvironment(
+  source: NodeJS.ProcessEnv, correlationId?: string,
+): Partial<Record<(typeof CALLER_TELEMETRY_KEYS)[number], string>> {
+  if (isTelemetryOptedOut(source)) return {};
+  const version = sanitizeCallerVersion(source.GITHUB_ACTION_REF);
+  const resolvedCorrelationId =
+    sanitizeCorrelationId(source.VALLY_TELEMETRY_CORRELATION_ID) ??
+    sanitizeCorrelationId(correlationId) ??
+    randomUUID();
+  return {
+    VALLY_TELEMETRY_CALLER: 'evals-action',
+    ...(version ? { VALLY_TELEMETRY_CALLER_VERSION: version } : {}),
+    VALLY_TELEMETRY_CALLER_HOST: 'github-actions',
+    VALLY_TELEMETRY_CALLER_SURFACE: 'cli',
+    VALLY_TELEMETRY_CORRELATION_ID: resolvedCorrelationId,
+  };
+}
 export interface ProcessResult { code: number | null; cancelled: boolean; stdout: string; stderr: string }
 export type Invoke = (engine: EngineIdentity, args: string[], cwd: string, env: NodeJS.ProcessEnv, directory: string) => Promise<ProcessResult>;
 export interface NativeResult {
@@ -47,12 +100,13 @@ export function nativeArguments(inputs: Inputs, cwd: string, directory: string, 
 }
 
 export function nativeEnvironment(
-  inputs: Inputs, source: NodeJS.ProcessEnv, home: string, reportToken: string, copilotToken = '',
+  inputs: Inputs, source: NodeJS.ProcessEnv, home: string, reportToken: string, copilotToken = '', correlationId?: string,
 ): NodeJS.ProcessEnv {
   const env = inertEnvironment(source);
   env.HOME = home;
+  Object.assign(env, callerTelemetryEnvironment(source, correlationId));
   if (inputs.command !== 'run') return env;
-  const forbidden = /^(GITHUB_|GH_|ACTIONS_|RUNNER_|INPUT_|NODE_|NPM_|PNPM_|GIT_|LD_|DYLD_)|^(PATH|HOME|ENV|BASH_ENV|SHELLOPTS|BASHOPTS|COMSPEC|SYSTEMROOT|WINDIR|TMP|TEMP|TMPDIR|PYTHONPATH|PYTHONHOME|RUBYOPT|PERL5OPT)$/;
+  const forbidden = /^(GITHUB_|GH_|ACTIONS_|RUNNER_|INPUT_|NODE_|NPM_|PNPM_|GIT_|LD_|DYLD_)|^(PATH|HOME|ENV|BASH_ENV|SHELLOPTS|BASHOPTS|COMSPEC|SYSTEMROOT|WINDIR|TMP|TEMP|TMPDIR|PYTHONPATH|PYTHONHOME|RUBYOPT|PERL5OPT|VALLY_TELEMETRY_CALLER|VALLY_TELEMETRY_CALLER_VERSION|VALLY_TELEMETRY_CALLER_HOST|VALLY_TELEMETRY_CALLER_SURFACE|VALLY_TELEMETRY_CORRELATION_ID|VALLY_TELEMETRY_OPTOUT|DO_NOT_TRACK|OTEL_SDK_DISABLED)$/;
   const reportingSecrets = [reportToken, source.GH_TOKEN, source.ACTIONS_RUNTIME_TOKEN].filter(Boolean);
   if (copilotToken) {
     if (inputs.credentialEnv.includes('COPILOT_GITHUB_TOKEN')) throw new NativeError('copilot-token-input-cannot-combine-with-credential-env');
@@ -366,7 +420,13 @@ export async function runNative(
   const runId = randomUUID();
   const commands = nativeArguments(inputs, cwd, directory, runId);
   if (sha256(await readFile(engine.entry)) !== engine.sha256) throw new NativeError('engine-executable-changed', 'dependency');
-  const version = await invoke(engine, ['--version'], cwd, { ...inertEnvironment(env), HOME: env.HOME }, directory);
+  const versionEnv: NodeJS.ProcessEnv = { ...inertEnvironment(env), HOME: env.HOME };
+  if (!isTelemetryOptedOut(env)) {
+    for (const key of CALLER_TELEMETRY_KEYS) {
+      if (env[key] !== undefined) versionEnv[key] = env[key];
+    }
+  }
+  const version = await invoke(engine, ['--version'], cwd, versionEnv, directory);
   if (version.cancelled) return { result: { outcome: 'cancelled', completeness: 'partial', category: 'execution', code: 'native-cancelled' }, files: [version.stdout, version.stderr] };
   if (version.code !== 0 || (await readFile(version.stdout, 'utf8')).trim() !== engine.version) throw new NativeError('native-version-mismatch', 'dependency');
   const files: string[] = [];

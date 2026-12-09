@@ -507,6 +507,18 @@ checks, including explicit opt-outs, without listing them in `credential-env`.
 Other environment filtering remains unchanged;
 telemetry endpoints, headers and arbitrary ambient variables are not forwarded.
 
+When telemetry is not opted out (`VALLY_TELEMETRY_OPTOUT` is not `1`, `true`,
+or `yes`; `DO_NOT_TRACK` is not `1` or `true`; and `OTEL_SDK_DISABLED` is not
+`true`), the Action passes discrete caller-attribution variables to Vally:
+`VALLY_TELEMETRY_CALLER=evals-action`, `VALLY_TELEMETRY_CALLER_HOST=github-actions`,
+`VALLY_TELEMETRY_CALLER_SURFACE=cli`, a per-invocation lowercase UUID v4
+`VALLY_TELEMETRY_CORRELATION_ID` (preserving a valid caller-supplied UUID v4
+when set), and `VALLY_TELEMETRY_CALLER_VERSION` when `GITHUB_ACTION_REF` is a
+strict release or prerelease semver tag (omitted for moving tags such as `v0`,
+commit SHAs, or local checkouts). These variables contain no repository names,
+actor logins, file paths, or secrets, and are omitted whenever telemetry is
+opted out.
+
 See [Copilot in Actions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli-in-actions)
 and [SDK server authentication](https://docs.github.com/en/copilot/how-tos/copilot-sdk/auth/server-to-server-tokens).
 Live entitlement, organization policy, subject/judge compatibility and billing

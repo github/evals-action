@@ -37,6 +37,15 @@ describe('telemetry workflow contracts', () => {
     expect(steps).toHaveLength(1);
     expect(steps[0]).toMatchObject({ uses: 'github/evals-action@v0', env: { VALLY_TELEMETRY_OPTOUT: '1' } });
     expect(steps[0]!.with).not.toHaveProperty('credential-env');
+    for (const name of [
+      'VALLY_TELEMETRY_CALLER=evals-action',
+      'VALLY_TELEMETRY_CALLER_VERSION',
+      'VALLY_TELEMETRY_CALLER_HOST=github-actions',
+      'VALLY_TELEMETRY_CALLER_SURFACE=cli',
+      'VALLY_TELEMETRY_CORRELATION_ID',
+    ]) {
+      expect(readme).toContain(name);
+    }
   });
 });
 
