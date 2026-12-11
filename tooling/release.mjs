@@ -5,14 +5,6 @@ import { fileURLToPath } from 'node:url';
 
 const VERSION = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
-// Version-bound release-owner non-blocker dispositions recorded in github/evals-action#11.
-export const ACCEPTED_MISSING_LICENSE_TEXT = Object.freeze([
-  'binary@0.3.0',
-  'buffers@0.1.1',
-  'chainsaw@0.1.0',
-]);
-const ACCEPTED_MISSING_LICENSE_SET = new Set(ACCEPTED_MISSING_LICENSE_TEXT);
-
 const NON_EMPTY_TOKEN = /^\S+$/;
 
 function escapeWorkflowCommand(value) {
@@ -38,8 +30,7 @@ export function unresolvedMissingLicenseText(inventory) {
     if (item.status !== 'missing-license-text') {
       throw new Error(`Bundled dependency ${item.name}@${item.version} has unknown license status ${JSON.stringify(item.status)}.`);
     }
-    const id = `${item.name}@${item.version}`;
-    if (!ACCEPTED_MISSING_LICENSE_SET.has(id)) unresolved.push(id);
+    unresolved.push(`${item.name}@${item.version}`);
   }
   return unresolved;
 }
@@ -59,7 +50,7 @@ export function planRelease({ version, prerelease, tags, missingLicenseText }) {
   const parsed = parseVersion(version);
   if (tags.includes(version)) throw new Error(`Tag ${version} already exists; published version tags are never moved.`);
   if (!prerelease && missingLicenseText > 0) {
-    throw new Error(`${missingLicenseText} bundled dependencies have unaccepted missing-license-text; resolve or record a release-owner disposition before a stable release.`);
+    throw new Error(`${missingLicenseText} bundled dependencies have missing-license-text; resolve them before a stable release.`);
   }
   const versions = tags.filter((tag) => VERSION.test(tag)).map(parseVersion);
   const newest = (candidates) => candidates.every((existing) => compare(parsed, existing) > 0);
@@ -177,7 +168,7 @@ function main() {
     version = decision.version;
   }
   emit({ release: true, ...planRelease({ version, prerelease: flag(prerelease, 'prerelease'), tags, missingLicenseText }) });
-  if (missingLicenseText > 0) process.stdout.write(`::warning::${missingLicenseText} bundled dependencies remain unaccepted missing-license-text (prerelease only): ${escapeWorkflowCommand(unresolved.join(', '))}.\n`);
+  if (missingLicenseText > 0) process.stdout.write(`::warning::${missingLicenseText} bundled dependencies remain missing-license-text (prerelease only): ${escapeWorkflowCommand(unresolved.join(', '))}.\n`);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) main();

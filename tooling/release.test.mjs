@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  ACCEPTED_MISSING_LICENSE_TEXT,
   isAncestor,
   nextVersion,
   parseVersion,
@@ -62,21 +61,17 @@ test('refuses stable releases while bundled license text is unresolved', () => {
   assert.doesNotThrow(() => planRelease({ version: 'v0.3.0', prerelease: true, tags: [], missingLicenseText: 3 }));
 });
 
-test('accepts only the exact version-bound #11 missing-license-text dispositions', () => {
-  assert.deepEqual(ACCEPTED_MISSING_LICENSE_TEXT, ['binary@0.3.0', 'buffers@0.1.1', 'chainsaw@0.1.0']);
-  const acceptedInventory = [
+test('reports every missing-license-text entry as unresolved and validates inventory entries', () => {
+  const cleanInventory = [
     { name: 'yaml', version: '2.9.1', status: 'license-text-included', sources: ['LICENSE'] },
-    { name: 'binary', version: '0.3.0', status: 'missing-license-text', sources: [] },
-    { name: 'buffers', version: '0.1.1', status: 'missing-license-text', sources: [] },
-    { name: 'chainsaw', version: '0.1.0', status: 'missing-license-text', sources: [] },
-  ];
-  assert.deepEqual(unresolvedMissingLicenseText(acceptedInventory), []);
-  assert.deepEqual(unresolvedMissingLicenseText([
-    ...acceptedInventory,
-    { name: 'new-pkg', version: '1.0.0', status: 'missing-license-text', sources: [] },
-    { name: 'binary', version: '0.3.1', status: 'missing-license-text', sources: [] },
     { name: 'other', version: '2.0.0', status: 'license-text-included', sources: ['LICENSE'] },
-  ]), ['new-pkg@1.0.0', 'binary@0.3.1']);
+  ];
+  assert.deepEqual(unresolvedMissingLicenseText(cleanInventory), []);
+  assert.deepEqual(unresolvedMissingLicenseText([
+    ...cleanInventory,
+    { name: 'binary', version: '0.3.0', status: 'missing-license-text', sources: [] },
+    { name: 'new-pkg', version: '1.0.0', status: 'missing-license-text', sources: [] },
+  ]), ['binary@0.3.0', 'new-pkg@1.0.0']);
   assert.throws(() => unresolvedMissingLicenseText(null), /must be an array/);
   assert.throws(() => unresolvedMissingLicenseText([{ name: 'bad name', version: '1.0.0', status: 'license-text-included', sources: ['LICENSE'] }]), /invalid identity or sources/);
   assert.throws(() => unresolvedMissingLicenseText([{ name: 'yaml', version: '2.9.1', status: 'license-text-included', sources: [] }]), /without any sources/);
@@ -187,7 +182,7 @@ test('CLI rejects diverged tags and skips a HEAD behind the latest release', (t)
   assert.match(output, /v0\.2\.1 is not an ancestor/);
 });
 
-test('CLI allows stable plan and recheck for #11 dispositions and blocks unaccepted gaps', (t) => {
+test('CLI allows stable plan and recheck when all licenses are included and blocks missing-license-text entries', (t) => {
   const repo = mkdtempSync(join(tmpdir(), 'release-license-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], { cwd: repo, encoding: 'utf8' });
@@ -199,12 +194,10 @@ test('CLI allows stable plan and recheck for #11 dispositions and blocks unaccep
   });
 
   mkdirSync(join(repo, 'dist'));
-  const accepted = [
-    { name: 'binary', version: '0.3.0', status: 'missing-license-text', sources: [] },
-    { name: 'buffers', version: '0.1.1', status: 'missing-license-text', sources: [] },
-    { name: 'chainsaw', version: '0.1.0', status: 'missing-license-text', sources: [] },
+  const included = [
+    { name: 'yaml', version: '2.9.1', status: 'license-text-included', sources: ['LICENSE'] },
   ];
-  writeFileSync(join(repo, 'dist', 'bundled-dependencies.json'), JSON.stringify(accepted));
+  writeFileSync(join(repo, 'dist', 'bundled-dependencies.json'), JSON.stringify(included));
   git('init', '-q');
   git('add', '.');
   git('commit', '-q', '-m', 'feat: initial');
@@ -222,20 +215,20 @@ test('CLI allows stable plan and recheck for #11 dispositions and blocks unaccep
   assert.match(stableRecheck, /^latest=true$/m);
 
   writeFileSync(join(repo, 'dist', 'bundled-dependencies.json'), JSON.stringify([
-    ...accepted,
-    { name: 'binary', version: '0.3.1', status: 'missing-license-text', sources: [] },
+    ...included,
+    { name: 'binary', version: '0.3.0', status: 'missing-license-text', sources: [] },
   ]));
   assert.throws(() => runCli(['plan', 'minor', 'false', 'false']), (error) => {
-    assert.match(error.stderr.toString(), /unaccepted missing-license-text/);
+    assert.match(error.stderr.toString(), /missing-license-text/);
     return true;
   });
   assert.throws(() => runCli(['recheck', 'v0.3.0', 'false', 'true', 'true'], { RELEASE_TAGS: 'v0.2.0' }), (error) => {
-    assert.match(error.stderr.toString(), /unaccepted missing-license-text/);
+    assert.match(error.stderr.toString(), /missing-license-text/);
     return true;
   });
   const prereleasePlan = runCli(['plan', 'minor', 'true', 'false']);
   assert.match(prereleasePlan, /^tag=v0\.3\.0$/m);
-  assert.match(prereleasePlan, /::warning::1 bundled dependencies remain unaccepted missing-license-text \(prerelease only\): binary@0\.3\.1\./);
+  assert.match(prereleasePlan, /::warning::1 bundled dependencies remain missing-license-text \(prerelease only\): binary@0\.3\.0\./);
 
   writeFileSync(join(repo, 'dist', 'bundled-dependencies.json'), JSON.stringify([
     { name: 'broken', version: '1.0.0', status: 'license-text-included', sources: [] },
