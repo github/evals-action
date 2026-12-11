@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { build } from 'esbuild';
 import { bundledLicenseNotices } from './license-notices.mjs';
-import { ACCEPTED_MISSING_LICENSE_TEXT, unresolvedMissingLicenseText } from './release.mjs';
+import { unresolvedMissingLicenseText } from './release.mjs';
 
 test('bundled notices are deterministic, preserve full terms, and expose missing terms', async () => {
   const root = await mkdtemp(join(tmpdir(), 'evals-licenses-'));
@@ -136,14 +136,15 @@ test('dependency inventory excludes code removed completely by tree shaking', as
   }
 });
 
-test('packaged dependency inventory preserves the three #11-accepted upstream license gaps', async () => {
+test('packaged dependency inventory has zero missing-license-text entries and excludes unzip-stream', async () => {
   const inventory = JSON.parse(await readFile(resolve('dist/bundled-dependencies.json'), 'utf8'));
   const missing = inventory.filter(item => item.status === 'missing-license-text')
     .map(item => `${item.name}@${item.version}`);
-  assert.deepEqual(missing, ['binary@0.3.0', 'buffers@0.1.1', 'chainsaw@0.1.0']);
-  assert.deepEqual(missing, [...ACCEPTED_MISSING_LICENSE_TEXT]);
+  assert.deepEqual(missing, []);
   assert.deepEqual(unresolvedMissingLicenseText(inventory), []);
-  assert.equal(inventory.find(item => item.name === 'buffers').declaredLicense, null);
+  for (const excluded of ['unzip-stream', 'binary', 'buffers', 'chainsaw']) {
+    assert.equal(inventory.find(item => item.name === excluded), undefined, excluded);
+  }
   assert.deepEqual(inventory.find(item => item.name === '@nodable/entities').sources, [
     'https://github.com/nodable/val-parsers/blob/ac48e7ea591da372be023a481875c747535812b3/LICENSE',
   ]);

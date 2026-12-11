@@ -408,7 +408,8 @@ example `origin/main` in CI.
 
 To shard one experiment, set `command: run` and `experiment-shard: i/n` in a
 matrix. Each shard uploads only its plan, its manifest and the per-variant
-results as an `evals-experiment-shard` artifact. Shard results keep grades and
+results, bundled as one `shard.json` file in an `evals-experiment-shard`
+artifact. Shard results keep grades and
 metrics but drop model output, events, grader evidence and workspace paths. A
 shard produces no report and
 no verdict. A later `command: merge` job with the same `report-id` and experiment

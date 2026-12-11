@@ -3,7 +3,7 @@ import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/pr
 import { dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { experimentRunId, mergeExperiment, runExperiments, stageShard } from '../src/experiment.js';
+import { experimentRunId, mergeExperiment, packShard, runExperiments, stageShard, unpackShard } from '../src/experiment.js';
 import { parseInputs } from '../src/inputs.js';
 import { nativeEnvironment } from '../src/native.js';
 import { sha256, type EngineIdentity } from '../src/tooling.js';
@@ -92,8 +92,10 @@ describe('real Vally experiments, built-in mock executor, no models', () => {
       expect(shard.result).toMatchObject({ outcome: 'not-run', completeness: 'partial', code: 'native-experiment-shard-complete' });
       expect(shard.shard?.trials).toBe(shard.result.executed);
       const destination = join(output, `staged-${index}`);
-      await stageShard(shard.shard!.directory, destination);
-      expect(await files(destination)).toEqual([
+      const stagedFiles = await stageShard(shard.shard!.directory, destination);
+      const unpacked = join(output, `unpacked-${index}`);
+      await unpackShard(await readFile(await packShard(destination, stagedFiles), 'utf8'), unpacked);
+      expect(await files(unpacked)).toEqual([
         'control/results.jsonl', 'control/run-summary.jsonl', 'plan-snapshot.json', 'shard-manifest.json',
         'treatment/results.jsonl', 'treatment/run-summary.jsonl',
       ]);
@@ -106,7 +108,7 @@ describe('real Vally experiments, built-in mock executor, no models', () => {
           if (record.gradeResult?.evidence !== undefined) expect(record.gradeResult.evidence).toBe('');
         }
       }
-      staged.push(destination);
+      staged.push(unpacked);
     }
     const merged = await mergeExperiment(engine, project, output, env, 'mixed.experiment.yaml', runId, staged);
     expect(merged.result).toMatchObject({ outcome: 'failed', code: 'native-verdict-failed', executed: 6, passed: 2, failed: 2 });

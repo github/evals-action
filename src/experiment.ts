@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { copyFile, lstat, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { ExperimentShard, Inputs } from './inputs.js';
 import { invokeVally, NativeError, parseNativeEvidence, verifyEngine, type Invoke, type NativeResult } from './native.js';
 import { inertEnvironment } from './policy.js';
@@ -337,4 +337,31 @@ export async function stageShard(shard: string, destination: string): Promise<st
     await copy(join(variant, 'run-summary.jsonl'), join(destination, entry.name, 'run-summary.jsonl'));
   }
   return files;
+}
+
+export const SHARD_BUNDLE = 'shard.json';
+const SHARD_FILE = /^(?:plan-snapshot\.json|shard-manifest\.json|(?!\.\.?\/)[^/\\:\0]+\/(?:results|run-summary)\.jsonl)$/;
+
+/**
+ * Packs staged shard files into one bundle so the artifact is a single-entry ZIP that the bundled reader can verify
+ * without a general-purpose unzip dependency.
+ */
+export async function packShard(directory: string, files: readonly string[]): Promise<string> {
+  const entries: Record<string, string> = {};
+  for (const file of files) entries[relative(directory, file).split(sep).join('/')] = await readFile(file, 'utf8');
+  const bundle = join(directory, SHARD_BUNDLE);
+  await writeFile(bundle, JSON.stringify({ schemaVersion: 1, files: entries }), { flag: 'wx' });
+  return bundle;
+}
+
+export async function unpackShard(content: string, destination: string): Promise<void> {
+  let files: unknown;
+  try { files = (JSON.parse(content) as { schemaVersion?: unknown; files?: unknown }).files; } catch { files = undefined; }
+  if (!files || typeof files !== 'object' || Array.isArray(files)) throw new NativeError('experiment-shard-content-invalid', 'evidence');
+  for (const [name, text] of Object.entries(files)) {
+    if (!SHARD_FILE.test(name) || typeof text !== 'string') throw new NativeError('experiment-shard-content-invalid', 'evidence');
+    const path = join(destination, ...name.split('/'));
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, text, { flag: 'wx' });
+  }
 }

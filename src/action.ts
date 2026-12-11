@@ -12,8 +12,8 @@ import { parseStructuredReport, renderReport, renderRunDiagnostics, structuredRe
 import { githubClient, ReportingError, takeReportToken, takeSecretInput } from './github.js';
 import { assertReportEvidence, postReport } from './reporter.js';
 import { acquireEngine, resolveRelease, sha256 } from './tooling.js';
-import { discoverReportArtifacts, discoverShardArtifacts, reportArtifactName, shardArtifactName, type ReportArtifact } from './artifacts.js';
-import { experimentRunId, mergeExperiment, runExperiments, stageShard } from './experiment.js';
+import { discoverReportArtifacts, discoverShardArtifacts, extractSingleFileFromZip, reportArtifactName, shardArtifactName, type ReportArtifact } from './artifacts.js';
+import { experimentRunId, mergeExperiment, packShard, runExperiments, SHARD_BUNDLE, stageShard, unpackShard } from './experiment.js';
 import { prepareSkillVersions, resolveSkillVersions } from './skill-versions.js';
 import { verifyRecordedRevision, verifyWorkflowRun, type WorkflowRunSource } from './workflow-run.js';
 
@@ -275,7 +275,7 @@ export async function runAction(): Promise<void> {
           Object.assign(report, operation.result);
           if (operation.shard) {
             const staged = join(nativeDirectory, `shard-staged-${randomUUID()}`);
-            shard = { directory: staged, files: await stageShard(operation.shard.directory, staged) };
+            shard = { directory: staged, files: [await packShard(staged, await stageShard(operation.shard.directory, staged))] };
           }
         }
       } else {
@@ -354,6 +354,8 @@ export async function runAction(): Promise<void> {
   }
 }
 
+const SHARD_BUNDLE_BYTES = 128 * 1024 * 1024;
+
 async function downloadShards(token: string, directory: string, reportId: string): Promise<string[]> {
   const shards = await discoverShardArtifacts(githubClient(token, requiredEnv('RUNNER_TEMP')), {
     repository: requiredEnv('GITHUB_REPOSITORY'), runId: positiveEnv('GITHUB_RUN_ID'),
@@ -362,10 +364,22 @@ async function downloadShards(token: string, directory: string, reportId: string
   const client = new DefaultArtifactClient();
   const directories: string[] = [];
   for (const shard of shards) {
+    const archive = join(directory, `shard-${shard.index}-of-${shard.total}-download`);
     const path = join(directory, `shard-${shard.index}-of-${shard.total}`);
+    await mkdir(archive);
     await mkdir(path);
-    const download = await client.downloadArtifact(shard.id, { path, expectedHash: `sha256:${shard.digest}` });
-    if (download.digestMismatch || download.downloadPath !== path) throw new NativeError('experiment-shard-digest-mismatch', 'evidence');
+    const download = await client.downloadArtifact(shard.id, { path: archive, expectedHash: `sha256:${shard.digest}`, skipDecompress: true });
+    if (download.digestMismatch || download.downloadPath !== archive) throw new NativeError('experiment-shard-digest-mismatch', 'evidence');
+    const entries = await readdir(archive);
+    if (entries.length !== 1) throw new NativeError('experiment-shard-content-invalid', 'evidence');
+    let content: string;
+    try {
+      const file = await containedFile(archive, entries[0]!, SHARD_BUNDLE_BYTES + 65_536);
+      content = extractSingleFileFromZip(await readFile(file), SHARD_BUNDLE, SHARD_BUNDLE_BYTES);
+    } catch {
+      throw new NativeError('experiment-shard-content-invalid', 'evidence');
+    }
+    await unpackShard(content, path);
     directories.push(path);
   }
   return directories;
@@ -449,12 +463,20 @@ async function readReportArtifact(
 ): Promise<Report> {
   const directory = await mkdtemp(join(requiredEnv('RUNNER_TEMP'), 'evals-report-download-'));
   try {
-    const download = await new DefaultArtifactClient().downloadArtifact(artifactId, { path: directory, expectedHash: `sha256:${digest}` });
+    const download = await new DefaultArtifactClient().downloadArtifact(artifactId, {
+      path: directory, expectedHash: `sha256:${digest}`, skipDecompress: true,
+    });
     if (download.digestMismatch || download.downloadPath !== directory) throw new NativeError('source-artifact-digest-mismatch', 'evidence');
     const entries = await readdir(directory);
-    if (entries.length !== 1 || entries[0] !== 'report.json') throw new NativeError('source-artifact-content-invalid', 'evidence');
-    const path = await containedFile(directory, 'report.json', 1024 * 1024);
-    const report = parseStructuredReport(await readFile(path, 'utf8'), {
+    if (entries.length !== 1) throw new NativeError('source-artifact-content-invalid', 'evidence');
+    let content: string;
+    try {
+      const path = await containedFile(directory, entries[0]!, 1024 * 1024 + 65_536);
+      content = extractSingleFileFromZip(await readFile(path), 'report.json', 1024 * 1024);
+    } catch {
+      throw new NativeError('source-artifact-content-invalid', 'evidence');
+    }
+    const report = parseStructuredReport(content, {
       reportId, repository: requiredEnv('GITHUB_REPOSITORY'), workflowRunId: positiveEnv('GITHUB_RUN_ID'),
       workflowRunAttempt: positiveEnv('GITHUB_RUN_ATTEMPT'), revision, ...(source && { source }),
     });

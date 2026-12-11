@@ -1,5 +1,13 @@
+import { crc32, inflateRawSync } from 'node:zlib';
 import { ReportingError, type GitHubClient } from './github.js';
 import { object } from './policy.js';
+
+const EOCD_SIGNATURE = 0x06054b50;
+const CENTRAL_HEADER_SIGNATURE = 0x02014b50;
+const LOCAL_HEADER_SIGNATURE = 0x04034b50;
+const ZIP64_MARKER = 0xffffffff;
+const MAX_ZIP_COMMENT = 0xffff;
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 export interface ReportArtifact {
   id: number;
@@ -10,6 +18,90 @@ export interface ReportArtifact {
 
 export function reportArtifactName(reportId: string, command: string, attempt: number, suffix: string): string {
   return `evals-report.${reportId}.${command}.${attempt}.${suffix}`;
+}
+
+export function extractSingleFileFromZip(archive: Buffer, expectedName: string, maximumBytes: number): string {
+  let eocd = -1;
+  const earliest = Math.max(0, archive.length - 22 - MAX_ZIP_COMMENT);
+  for (let offset = archive.length - 22; offset >= earliest; offset--) {
+    if (archive.readUInt32LE(offset) === EOCD_SIGNATURE && offset + 22 + archive.readUInt16LE(offset + 20) === archive.length) {
+      eocd = offset;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('Invalid ZIP archive.');
+  const disk = archive.readUInt16LE(eocd + 4);
+  const centralDisk = archive.readUInt16LE(eocd + 6);
+  const entriesOnDisk = archive.readUInt16LE(eocd + 8);
+  const totalEntries = archive.readUInt16LE(eocd + 10);
+  const centralSize = archive.readUInt32LE(eocd + 12);
+  const centralOffset = archive.readUInt32LE(eocd + 16);
+  if (disk !== 0 || centralDisk !== 0 || entriesOnDisk !== 1 || totalEntries !== 1 ||
+      centralSize === ZIP64_MARKER || centralOffset === ZIP64_MARKER ||
+      centralSize < 46 || centralOffset + centralSize > eocd) {
+    throw new Error('ZIP archive must contain exactly one entry.');
+  }
+
+  if (archive.readUInt32LE(centralOffset) !== CENTRAL_HEADER_SIGNATURE) throw new Error('Invalid ZIP central directory.');
+  const versionMadeBy = archive.readUInt16LE(centralOffset + 4);
+  const flags = archive.readUInt16LE(centralOffset + 8);
+  const method = archive.readUInt16LE(centralOffset + 10);
+  const expectedCrc = archive.readUInt32LE(centralOffset + 16);
+  const compressedSize = archive.readUInt32LE(centralOffset + 20);
+  const uncompressedSize = archive.readUInt32LE(centralOffset + 24);
+  const nameLength = archive.readUInt16LE(centralOffset + 28);
+  const extraLength = archive.readUInt16LE(centralOffset + 30);
+  const commentLength = archive.readUInt16LE(centralOffset + 32);
+  const diskStart = archive.readUInt16LE(centralOffset + 34);
+  const externalAttr = archive.readUInt32LE(centralOffset + 38);
+  const localOffset = archive.readUInt32LE(centralOffset + 42);
+  if (46 + nameLength + extraLength + commentLength !== centralSize || diskStart !== 0 ||
+      (flags & 0x0041) !== 0 || (method !== 0 && method !== 8) ||
+      compressedSize === ZIP64_MARKER || uncompressedSize === ZIP64_MARKER || localOffset === ZIP64_MARKER ||
+      uncompressedSize > maximumBytes || (externalAttr & 0x10) !== 0) {
+    throw new Error('Unsupported or unsafe ZIP entry.');
+  }
+  if ((versionMadeBy >> 8) === 3) {
+    const unixType = (externalAttr >>> 16) & 0o170000;
+    if (unixType !== 0 && unixType !== 0o100000) throw new Error('ZIP entry must be a regular file.');
+  }
+  const centralName = archive.subarray(centralOffset + 46, centralOffset + 46 + nameLength).toString('utf8');
+  if (centralName !== expectedName) throw new Error('Unexpected ZIP entry name.');
+
+  if (localOffset + 30 > centralOffset || archive.readUInt32LE(localOffset) !== LOCAL_HEADER_SIGNATURE) {
+    throw new Error('Invalid ZIP local header.');
+  }
+  const localFlags = archive.readUInt16LE(localOffset + 6);
+  const localMethod = archive.readUInt16LE(localOffset + 8);
+  const localNameLength = archive.readUInt16LE(localOffset + 26);
+  const localExtraLength = archive.readUInt16LE(localOffset + 28);
+  const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+  const dataEnd = dataStart + compressedSize;
+  if ((localFlags & 0x0041) !== 0 || localMethod !== method || dataEnd > centralOffset) {
+    throw new Error('Invalid ZIP local entry.');
+  }
+  const localName = archive.subarray(localOffset + 30, localOffset + 30 + localNameLength).toString('utf8');
+  if (localName !== expectedName) throw new Error('Mismatched ZIP entry name.');
+  if ((localFlags & 0x0008) === 0 && (
+    archive.readUInt32LE(localOffset + 14) !== expectedCrc ||
+    archive.readUInt32LE(localOffset + 18) !== compressedSize ||
+    archive.readUInt32LE(localOffset + 22) !== uncompressedSize
+  )) {
+    throw new Error('Mismatched ZIP local metadata.');
+  }
+
+  const compressed = archive.subarray(dataStart, dataEnd);
+  let content: Buffer;
+  if (method === 0) {
+    if (compressedSize !== uncompressedSize) throw new Error('Invalid stored ZIP entry.');
+    content = compressed;
+  } else {
+    content = inflateRawSync(compressed, { maxOutputLength: maximumBytes });
+  }
+  if (content.length !== uncompressedSize || content.length > maximumBytes || crc32(content) !== expectedCrc) {
+    throw new Error('Corrupt ZIP entry.');
+  }
+  return UTF8_DECODER.decode(content);
 }
 
 export async function discoverReportArtifacts(
