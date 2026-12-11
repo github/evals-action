@@ -23,7 +23,7 @@ describe('telemetry workflow contracts', () => {
     const packaged = workflow.jobs.packaged!;
     expect(packaged.env).toEqual({ VALLY_TELEMETRY_OPTOUT: '1', DO_NOT_TRACK: '1' });
     const acceptanceSteps = packaged.steps.filter((step) => step.uses === './');
-    expect(acceptanceSteps.map((step) => step.with?.command)).toEqual(['run', 'run', 'lint']);
+    expect(acceptanceSteps.map((step) => step.with?.command)).toEqual(['run', 'run', 'lint', 'report']);
     for (const step of acceptanceSteps) expect(step.env).toBeUndefined();
   });
 

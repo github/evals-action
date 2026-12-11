@@ -94,14 +94,29 @@ jobs:
           working-directory: tests/fixtures
           vally-version: 0.22.0
           report-id: native-lint
+      - name: Verify structured report download through the packaged Action
+        id: report
+        uses: ./
+        continue-on-error: true
+        with:
+          command: report
+          github-token: ''
+          report-id: native-pass
+          source-artifact-id: ${{ steps.passing.outputs.artifact-id }}
+          source-artifact-digest: ${{ steps.passing.outputs.artifact-digest }}
       - name: Check native results and structured uploads
         env:
+          EVENT_NAME: ${{ github.event_name }}
           PASS_OUTCOME: ${{ steps.passing.outputs.outcome }}
           PASS_STEP: ${{ steps.passing.outcome }}
           FAIL_OUTCOME: ${{ steps.failing.outputs.outcome }}
           FAIL_STEP: ${{ steps.failing.outcome }}
           LINT_OUTCOME: ${{ steps.lint.outputs.outcome }}
           LINT_STEP: ${{ steps.lint.outcome }}
+          REPORT_OUTCOME: ${{ steps.report.outputs.outcome }}
+          REPORT_EXECUTED: ${{ steps.report.outputs.executed }}
+          REPORT_PASSED: ${{ steps.report.outputs.passed }}
+          REPORT_STEP: ${{ steps.report.outcome }}
           PASS_ARTIFACT: ${{ steps.passing.outputs.artifact-id }}
           FAIL_ARTIFACT: ${{ steps.failing.outputs.artifact-id }}
           LINT_ARTIFACT: ${{ steps.lint.outputs.artifact-id }}
@@ -115,6 +130,7 @@ jobs:
             test "$PASS_STEP" = success
             test "$FAIL_OUTCOME" = not-run
             test "$LINT_OUTCOME" = not-run
+            test "$REPORT_OUTCOME" = not-run
           else
             test "$PASS_OUTCOME" = passed
             test "$PASS_STEP" = success
@@ -124,4 +140,10 @@ jobs:
             test "$FAILED" = 1
             test "$LINT_OUTCOME" = validated
             test "$LINT_STEP" = success
+            test "$REPORT_OUTCOME" = passed
+            test "$REPORT_EXECUTED" = 1
+            test "$REPORT_PASSED" = 1
+            if [ "$EVENT_NAME" != pull_request ]; then
+              test "$REPORT_STEP" = success
+            fi
           fi

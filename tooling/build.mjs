@@ -3,6 +3,22 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { bundledLicenseNotices } from './license-notices.mjs';
 
+// Report downloads always pass skipDecompress: true and extract report.json with node:zlib,
+// so unzip-stream (and its missing-license transitive dependencies) never run or belong in dist.
+const disableUnzipStream = {
+  name: 'disable-unzip-stream',
+  setup(pluginBuild) {
+    pluginBuild.onResolve({ filter: /^unzip-stream$/ }, () => ({
+      path: 'unzip-stream',
+      namespace: 'disabled-unzip-stream',
+    }));
+    pluginBuild.onLoad({ filter: /.*/, namespace: 'disabled-unzip-stream' }, () => ({
+      contents: 'export default { Extract() { throw new Error("unzip-stream is disabled; download artifacts with skipDecompress: true."); } };\n',
+      loader: 'js',
+    }));
+  },
+};
+
 const result = await build({
   entryPoints: ['src/index.ts'],
   outfile: 'dist/index.cjs',
@@ -16,6 +32,7 @@ const result = await build({
   write: false,
   minify: true,
   metafile: true,
+  plugins: [disableUnzipStream],
 });
 const notices = await bundledLicenseNotices(result.metafile.outputs['dist/index.cjs'].inputs);
 const outputs = [

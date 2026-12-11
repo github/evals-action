@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { runAction } from '../src/action.js';
 import type { NativeResult } from '../src/native.js';
 import { renderReport, renderRunDiagnostics, structuredReport, type Report } from '../src/reporting.js';
@@ -66,6 +67,39 @@ vi.mock('../src/native.js', async (importOriginal) => ({
   },
 }));
 
+function zipReport(text: string, entryName = 'report.json'): Buffer {
+  const data = Buffer.from(text, 'utf8');
+  const compressed = deflateRawSync(data);
+  const name = Buffer.from(entryName, 'utf8');
+  const sum = crc32(data);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(sum, 14);
+  local.writeUInt32LE(compressed.length, 18);
+  local.writeUInt32LE(data.length, 22);
+  local.writeUInt16LE(name.length, 26);
+  const centralOffset = local.length + name.length + compressed.length;
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(0x0314, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(8, 10);
+  central.writeUInt32LE(sum, 16);
+  central.writeUInt32LE(compressed.length, 20);
+  central.writeUInt32LE(data.length, 24);
+  central.writeUInt16LE(name.length, 28);
+  central.writeUInt32LE((0o100644 << 16) >>> 0, 38);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(central.length + name.length, 12);
+  eocd.writeUInt32LE(centralOffset, 16);
+  return Buffer.concat([local, name, compressed, central, name, eocd]);
+}
+
 let root: string;
 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
 const architecture = Object.getOwnPropertyDescriptor(process, 'arch')!;
@@ -95,8 +129,8 @@ beforeEach(async () => {
     GITHUB_WORKFLOW_SHA: 'b'.repeat(40), GITHUB_JOB: 'test', GITHUB_RUN_ID: '100',
     GITHUB_RUN_NUMBER: '10', GITHUB_RUN_ATTEMPT: '1',
   })) vi.stubEnv(name, value);
-  mocks.download.mockImplementation(async (artifactId: number, options: { path: string; expectedHash: string }) => {
-    await writeFile(join(options.path, 'report.json'), mocks.downloadReports[artifactId] ?? mocks.downloadReport);
+  mocks.download.mockImplementation(async (artifactId: number, options: { path: string; expectedHash: string; skipDecompress?: boolean }) => {
+    await writeFile(join(options.path, 'artifact.zip'), zipReport(mocks.downloadReports[artifactId] ?? mocks.downloadReport));
     return { downloadPath: options.path, digestMismatch: false };
   });
 });
@@ -1252,7 +1286,7 @@ it('rejects malformed, stale-identity and execution-shaped report commands befor
     vi.clearAllMocks();
     mocks.downloadReport = body;
     mocks.download.mockImplementation(async (_artifactId: number, options: { path: string }) => {
-      await writeFile(join(options.path, 'report.json'), mocks.downloadReport);
+      await writeFile(join(options.path, 'artifact.zip'), zipReport(mocks.downloadReport));
       return { downloadPath: options.path, digestMismatch: false };
     });
     await runAction();
@@ -1267,6 +1301,37 @@ it('rejects malformed, stale-identity and execution-shaped report commands befor
   await runAction();
   expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('report-command-does-not-accept-execution-inputs'));
   expect(mocks.post).not.toHaveBeenCalled();
+});
+
+it('downloads report artifacts with skipDecompress and rejects invalid archive contents', async () => {
+  mocks.downloadReport = structuredReport(importedReport());
+  mocks.inputs = {
+    command: 'report', 'source-artifact-id': '123',
+    'source-artifact-digest': 'd'.repeat(64),
+    'report-token': 'synthetic-report-token',
+  };
+  await runAction();
+  expect(mocks.download).toHaveBeenCalledWith(123, expect.objectContaining({
+    expectedHash: `sha256:${'d'.repeat(64)}`, skipDecompress: true,
+  }));
+
+  for (const writeInvalid of [
+    async (dir: string) => { await writeFile(join(dir, 'artifact.zip'), 'not-a-zip'); },
+    async (dir: string) => { await writeFile(join(dir, 'artifact.zip'), zipReport(mocks.downloadReport, 'other.json')); },
+    async (dir: string) => {
+      await writeFile(join(dir, 'a.zip'), zipReport(mocks.downloadReport));
+      await writeFile(join(dir, 'b.zip'), zipReport(mocks.downloadReport));
+    },
+  ]) {
+    vi.clearAllMocks();
+    mocks.download.mockImplementationOnce(async (_id: number, options: { path: string }) => {
+      await writeInvalid(options.path);
+      return { downloadPath: options.path, digestMismatch: false };
+    });
+    await runAction();
+    expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('source-artifact-content-invalid'));
+    expect(mocks.post).not.toHaveBeenCalled();
+  }
 });
 
 it('enforces platform/input guards and still writes minimal reports', async () => {

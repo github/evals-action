@@ -12,7 +12,7 @@ import { parseStructuredReport, renderReport, renderRunDiagnostics, structuredRe
 import { githubClient, ReportingError, takeReportToken, takeSecretInput } from './github.js';
 import { assertReportEvidence, postReport } from './reporter.js';
 import { acquireEngine, resolveRelease, sha256 } from './tooling.js';
-import { discoverReportArtifacts, reportArtifactName, type ReportArtifact } from './artifacts.js';
+import { discoverReportArtifacts, extractSingleFileFromZip, reportArtifactName, type ReportArtifact } from './artifacts.js';
 import { verifyRecordedRevision, verifyWorkflowRun, type WorkflowRunSource } from './workflow-run.js';
 
 const execute = promisify(execFile);
@@ -378,12 +378,20 @@ async function readReportArtifact(
 ): Promise<Report> {
   const directory = await mkdtemp(join(requiredEnv('RUNNER_TEMP'), 'evals-report-download-'));
   try {
-    const download = await new DefaultArtifactClient().downloadArtifact(artifactId, { path: directory, expectedHash: `sha256:${digest}` });
+    const download = await new DefaultArtifactClient().downloadArtifact(artifactId, {
+      path: directory, expectedHash: `sha256:${digest}`, skipDecompress: true,
+    });
     if (download.digestMismatch || download.downloadPath !== directory) throw new NativeError('source-artifact-digest-mismatch', 'evidence');
     const entries = await readdir(directory);
-    if (entries.length !== 1 || entries[0] !== 'report.json') throw new NativeError('source-artifact-content-invalid', 'evidence');
-    const path = await containedFile(directory, 'report.json', 1024 * 1024);
-    const report = parseStructuredReport(await readFile(path, 'utf8'), {
+    if (entries.length !== 1) throw new NativeError('source-artifact-content-invalid', 'evidence');
+    let content: string;
+    try {
+      const path = await containedFile(directory, entries[0]!, 1024 * 1024 + 65_536);
+      content = extractSingleFileFromZip(await readFile(path), 'report.json', 1024 * 1024);
+    } catch {
+      throw new NativeError('source-artifact-content-invalid', 'evidence');
+    }
+    const report = parseStructuredReport(content, {
       reportId, repository: requiredEnv('GITHUB_REPOSITORY'), workflowRunId: positiveEnv('GITHUB_RUN_ID'),
       workflowRunAttempt: positiveEnv('GITHUB_RUN_ATTEMPT'), revision, ...(source && { source }),
     });
