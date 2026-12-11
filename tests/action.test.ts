@@ -23,7 +23,7 @@ const mocks = vi.hoisted(() => ({
   result: {} as NativeResult,
   lintResult: {} as NativeResult, nativeCommands: vi.fn(),
   fetch: vi.fn<typeof fetch>(),
-  prepare: vi.fn(async () => []), experimentRun: vi.fn(), experimentMerge: vi.fn(),
+  prepare: vi.fn(async () => []), resolve: vi.fn(async () => []), experimentRun: vi.fn(), experimentMerge: vi.fn(),
 }));
 vi.mock('@actions/core', () => ({
   getInput: (key: string, options?: { trimWhitespace?: boolean }) => {
@@ -71,6 +71,7 @@ vi.mock('../src/native.js', async (importOriginal) => ({
 vi.mock('../src/skill-versions.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/skill-versions.js')>(),
   prepareSkillVersions: mocks.prepare,
+  resolveSkillVersions: mocks.resolve,
 }));
 vi.mock('../src/experiment.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/experiment.js')>(),
@@ -1589,8 +1590,10 @@ it('runs experiments with native verdicts, refreshed skill versions, and no inje
 
 it('uploads only allowlisted shard evidence and no report or verdict for an experiment shard', async () => {
   mocks.inputs = { command: 'run', 'working-directory': '.', experiments: 'a.experiment.yaml', 'experiment-shard': '1/2', 'report-id': 'experiments' };
+  mocks.prepare.mockResolvedValueOnce([{ skill: 's', ref: 'v1', path: 'p', commit: 'c'.repeat(40) }] as never);
   await runAction();
-  expect(mocks.experimentRun.mock.calls[0]?.[5]).toEqual({ index: 1, total: 2, runId: experimentRunId('o/r', 100, 'experiments', 'a.experiment.yaml') });
+  const skillVersions = [{ path: 'p', commit: 'c'.repeat(40) }];
+  expect(mocks.experimentRun.mock.calls[0]?.[5]).toEqual({ index: 1, total: 2, runId: experimentRunId('o/r', 100, 'experiments', 'a.experiment.yaml', { revision: 'a'.repeat(40), skillVersions }) });
   expect(mocks.upload).toHaveBeenCalledTimes(1);
   const [name, files, directory] = mocks.upload.mock.calls[0]!;
   expect(name).toMatch(/^evals-experiment-shard\.experiments\.1\.1-of-2\.[A-Za-z0-9_-]{6}$/);
@@ -1627,13 +1630,15 @@ it('merges digest-verified shards from this run into one run report without cred
   mocks.fetch.mockImplementation(async () => Response.json({ artifacts: [shard(11, 1, 1), shard(12, 1, 2), shard(22, 2, 2)] }));
   mocks.download.mockImplementation(async (_id: number, options: { path: string }) => ({ downloadPath: options.path, digestMismatch: false }));
   mocks.result = { ...mocks.result, outcome: 'passed', code: 'native-verdict-passed', passed: 1, failed: 0 };
+  const skillVersions = [{ path: 'p', commit: 'c'.repeat(40) }];
+  mocks.resolve.mockResolvedValueOnce(skillVersions as never);
   await runAction();
   expect(mocks.download.mock.calls.map(([id, options]) => [id, (options as { expectedHash: string }).expectedHash])).toEqual([
     [11, `sha256:${'1'.repeat(64)}`], [22, `sha256:${'2'.repeat(64)}`],
   ]);
   const [, , , env, experiment, runId, directories] = mocks.experimentMerge.mock.calls[0]!;
   expect(env).not.toHaveProperty('COPILOT_GITHUB_TOKEN');
-  expect([experiment, runId]).toEqual(['a.experiment.yaml', experimentRunId('o/r', 100, 'experiments', 'a.experiment.yaml')]);
+  expect([experiment, runId]).toEqual(['a.experiment.yaml', experimentRunId('o/r', 100, 'experiments', 'a.experiment.yaml', { revision: 'a'.repeat(40), skillVersions })]);
   expect((directories as string[]).map((path) => path.split(/[\\/]/).at(-1))).toEqual(['shard-1-of-2', 'shard-2-of-2']);
   expect(mocks.prepare).not.toHaveBeenCalled();
   expect(mocks.nativeCommands).not.toHaveBeenCalled();

@@ -163,6 +163,8 @@ describe('experiment inputs', () => {
     [{ experiments: 'a.experiment.yaml\nb.experiment.yaml', 'experiment-shard': '1/2' }, /exactly one/],
     [{ command: '', experiments: 'a.experiment.yaml', 'experiment-shard': '1/2' }, /exactly one/],
     [{ command: 'merge', experiments: 'a.experiment.yaml\nb.experiment.yaml' }, /exactly one/],
+    [{ command: 'lint', experiments: 'a.experiment.yaml' }, /all, run, or merge/],
+    [{ command: 'plan', experiments: 'a.experiment.yaml' }, /all, run, or merge/],
     [{ command: 'merge' }, /exactly one/],
     [{ experiments: 'a.experiment.yaml', runs: '2' }, /workers/],
     [{ command: 'merge', experiments: 'a.experiment.yaml', workers: '2' }, /merge/],

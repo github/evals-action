@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -11,7 +11,7 @@ import { containedFile, inertEnvironment } from './policy.js';
 // holds a Git-ignored copy of the committed skill at that local ref, refreshed before every run.
 export const skillVersionsDirectory = '.copilot/evals/skill-versions';
 const workingCopyRef = 'working-copy';
-const safeRef = /^(?!-)(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._/~^-]{1,200}$/;
+const safeRef = /^(?!-)(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._/~^+@-]{1,200}$/;
 const excludedEntries = new Set(['.git', '.github', '.copilot', '.vscode', 'node_modules']);
 const maxFiles = 256;
 const maxFileBytes = 1_000_000;
@@ -129,22 +129,25 @@ async function assertNoLinks(root: string, target: string): Promise<void> {
   }
 }
 
-/** Replaces one skill version folder with the committed skill at a local ref. Never fetches. */
-export async function refreshSkillVersion(root: string, location: SkillVersion): Promise<PreparedSkillVersion> {
+async function resolveCommit(root: string, location: SkillVersion): Promise<{ top: string; commit: string }> {
   if (!safeRef.test(location.ref)) throw new NativeError('skill-version-ref-unresolved');
   let top: string;
   try { top = resolve((await git(root, ['rev-parse', '--show-toplevel'])).toString('utf8').trim()); }
   catch { throw new NativeError('skill-version-git-unavailable'); }
-  let commit: string;
-  try { commit = (await git(top, ['rev-parse', '--verify', `${location.ref}^{commit}`])).toString('utf8').trim(); }
+  try { return { top, commit: (await git(top, ['rev-parse', '--verify', `${location.ref}^{commit}`])).toString('utf8').trim() }; }
   catch { throw new NativeError('skill-version-ref-unresolved'); }
+}
+
+/** Replaces one skill version folder with the committed skill at a local ref. Never fetches. */
+export async function refreshSkillVersion(root: string, location: SkillVersion): Promise<PreparedSkillVersion> {
+  const { top, commit } = await resolveCommit(root, location);
   const skillDirectory = resolve(root, ...location.skill.split('/'));
   const prefix = posix(relative(top, skillDirectory));
   if (!prefix || prefix === '..' || prefix.startsWith('../') || isAbsolute(prefix)) throw new NativeError('skill-version-path-invalid', 'policy');
   let tree: string;
   try { tree = (await git(top, ['ls-tree', '-r', '-z', commit, '--', `${prefix}/`])).toString('utf8'); }
   catch { throw new NativeError('skill-version-git-read-failed'); }
-  const requests: { path: string; oid: string }[] = [];
+  const requests: { path: string; oid: string; executable: boolean }[] = [];
   for (const record of tree.split('\0').filter(Boolean)) {
     const tab = record.indexOf('\t');
     const [mode = '', , oid = ''] = record.slice(0, tab).split(/\s+/);
@@ -155,11 +158,11 @@ export async function refreshSkillVersion(root: string, location: SkillVersion):
     if (mode !== '100644' && mode !== '100755') continue;
     if (!/^[a-f0-9]{40,64}$/.test(oid)) throw new NativeError('skill-version-git-read-failed');
     if (requests.length >= maxFiles) throw new NativeError('skill-version-too-large');
-    requests.push({ path: segments.join('/'), oid });
+    requests.push({ path: segments.join('/'), oid, executable: mode === '100755' });
   }
   if (!requests.some((request) => request.path === 'SKILL.md')) throw new NativeError('skill-version-skill-md-missing');
   const raw = await readBlobs(top, requests.map((request) => request.oid));
-  const files: { path: string; bytes: Buffer }[] = [];
+  const files: { path: string; bytes: Buffer; executable: boolean }[] = [];
   let offset = 0;
   let total = 0;
   for (const request of requests) {
@@ -172,23 +175,46 @@ export async function refreshSkillVersion(root: string, location: SkillVersion):
     total += size;
     if (size > maxFileBytes || total > maxTotalBytes) throw new NativeError('skill-version-too-large');
     if (raw[end + 1 + size] !== 0x0a) throw new NativeError('skill-version-git-read-failed');
-    files.push({ path: request.path, bytes: Buffer.from(raw.subarray(end + 1, end + 1 + size)) });
+    files.push({ path: request.path, bytes: Buffer.from(raw.subarray(end + 1, end + 1 + size)), executable: request.executable });
     offset = end + 2 + size;
   }
   const versionsRoot = join(root, ...skillVersionsDirectory.split('/'));
   const target = join(root, ...skillVersionPath(location).split('/'));
   await assertNoLinks(root, target);
   await mkdir(versionsRoot, { recursive: true });
-  await writeFile(join(versionsRoot, '.gitignore'), '*\n', { flag: 'wx' }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== 'EEXIST') throw error;
-  });
+  await ensureIgnored(join(versionsRoot, '.gitignore'));
   await rm(target, { recursive: true, force: true });
   for (const file of files) {
     const destination = join(target, ...file.path.split('/'));
     await mkdir(dirname(destination), { recursive: true });
-    await writeFile(destination, file.bytes, { flag: 'wx' });
+    await writeFile(destination, file.bytes, { flag: 'wx', mode: file.executable ? 0o755 : 0o644 });
+    if (file.executable) await chmod(destination, 0o755);
   }
   return { ...location, path: skillVersionPath(location), commit };
+}
+
+// Restores the generated ignore rule so refreshed copies can never be committed by accident.
+async function ensureIgnored(file: string): Promise<void> {
+  let existing: string | undefined;
+  try {
+    if (!(await lstat(file)).isFile()) throw new NativeError('skill-version-path-invalid', 'policy');
+    existing = await readFile(file, 'utf8');
+  } catch (error) {
+    if (error instanceof NativeError || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if (existing?.split(/\r?\n/).some((line) => line.trim() === '*')) return;
+  await writeFile(file, '*\n');
+}
+
+/** Resolves each referenced skill version to its commit without writing files. */
+export async function resolveSkillVersions(root: string, experiments: readonly string[]): Promise<{ path: string; commit: string }[]> {
+  const found = new Map<string, SkillVersion>();
+  for (const experiment of experiments) {
+    for (const location of await experimentSkillVersions(root, experiment)) found.set(skillVersionPath(location), location);
+  }
+  const resolved: { path: string; commit: string }[] = [];
+  for (const [path, location] of found) resolved.push({ path, commit: (await resolveCommit(root, location)).commit });
+  return resolved;
 }
 
 /** Refreshes every skill version the experiments reference before Vally runs them. */

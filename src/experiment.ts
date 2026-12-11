@@ -16,9 +16,18 @@ export interface ExperimentOutcome {
 type Kind = 'run' | 'shard' | 'merge';
 interface Entry { label: string; directory: string; exit: number; runId: string; shard: string }
 
-/** Stable across attempts so a partial rerun of failed shards still merges with earlier shards. */
-export function experimentRunId(repository: string, workflowRunId: number, reportId: string, experiment: string): string {
-  return sha256(JSON.stringify(['evals-action-experiment', repository, workflowRunId, reportId, experiment])).slice(0, 32);
+export interface ExperimentInputs { revision: string; skillVersions: readonly { path: string; commit: string }[] }
+
+/**
+ * Stable across attempts so a partial rerun of failed shards still merges with earlier shards. The checkout revision
+ * and skill-version commits are part of the identity so shards run against different inputs can never merge.
+ */
+export function experimentRunId(
+  repository: string, workflowRunId: number, reportId: string, experiment: string, inputs: ExperimentInputs,
+): string {
+  const versions = inputs.skillVersions.map(({ path, commit }) => [path, commit]).sort(([a], [b]) => a! < b! ? -1 : a! > b! ? 1 : 0);
+  return sha256(JSON.stringify(['evals-action-experiment', repository, workflowRunId, reportId, experiment, inputs.revision, versions]))
+    .slice(0, 32);
 }
 
 // Runs inside the acquired engine's dependency graph so the verdict is Vally's own summarizer
@@ -89,7 +98,7 @@ try {
     }
     if (completed && !sameSet(keys, completed)) reject('native-experiment-shard-keys-mismatch');
     if (kind === 'shard') {
-      trials.push(records.length);
+      trials.push(records.filter((record) => record.status !== 'skipped').length);
       continue;
     }
     let results;
@@ -255,12 +264,58 @@ export async function mergeExperiment(
   return { result: checked.result ?? failure('native-experiment-evidence-invalid', 'evidence', runId), files };
 }
 
-/** Copies only the allowlisted structured shard artifacts that `vally experiment merge` reads. */
+const gradeKeys = [
+  'name', 'kind', 'passed', 'score', 'status', 'mustPass', 'timestamp', 'weight', 'threshold', 'label', 'graderType',
+  'stimulusName', 'trajectoryId',
+] as const;
+const metadataKeys = ['model', 'executor', 'startedAt', 'completedAt'] as const;
+
+function pick(source: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const picked: Record<string, unknown> = {};
+  for (const key of keys) if (key in source) picked[key] = source[key];
+  return picked;
+}
+
+// Keeps only the structural grade fields Vally's merge verdict reads; free-form evidence and grader metadata are dropped.
+function projectGrade(grade: unknown): unknown {
+  if (!grade || typeof grade !== 'object' || Array.isArray(grade)) return grade;
+  const source = grade as Record<string, unknown>;
+  const projected = pick(source, gradeKeys);
+  if (typeof source.evidence === 'string') projected.evidence = '';
+  if (Array.isArray(source.details)) projected.details = source.details.map(projectGrade);
+  return projected;
+}
+
+// Drops trial content (model output, events, prompts, workspace paths) while keeping what `vally experiment merge` needs.
+function projectTrial(line: string): string {
+  let record: Record<string, unknown>;
+  try { record = JSON.parse(line) as Record<string, unknown>; } catch { throw new NativeError('native-experiment-results-malformed', 'evidence'); }
+  if (!record || typeof record !== 'object' || Array.isArray(record)) throw new NativeError('native-experiment-results-malformed', 'evidence');
+  const { workspacePath: _workspace, trajectory, gradeResult, ...rest } = record;
+  const projected: Record<string, unknown> = { ...rest };
+  if ('gradeResult' in record) projected.gradeResult = projectGrade(gradeResult);
+  if (trajectory && typeof trajectory === 'object' && !Array.isArray(trajectory)) {
+    const source = trajectory as Record<string, unknown>;
+    const metadata = source.metadata && typeof source.metadata === 'object' ? source.metadata as Record<string, unknown> : {};
+    projected.trajectory = {
+      ...pick(source, ['id', 'metrics', 'endReason']), output: '', events: [], metadata: pick(metadata, metadataKeys),
+    };
+  } else if ('trajectory' in record) projected.trajectory = trajectory;
+  return JSON.stringify(projected);
+}
+
+/**
+ * Stages the shard artifacts that `vally experiment merge` reads. Trial records are projected so the default shard
+ * artifact never carries trial content; raw native evidence is uploaded only with `upload-transcripts`.
+ */
 export async function stageShard(shard: string, destination: string): Promise<string[]> {
   const files: string[] = [];
-  const copy = async (from: string, to: string) => {
+  const source = async (from: string) => {
     const info = await lstat(from);
     if (!info.isFile()) throw new NativeError('native-experiment-shard-file-invalid', 'evidence');
+  };
+  const copy = async (from: string, to: string) => {
+    await source(from);
     await copyFile(from, to);
     files.push(to);
   };
@@ -269,11 +324,17 @@ export async function stageShard(shard: string, destination: string): Promise<st
   await copy(join(shard, 'shard-manifest.json'), join(destination, 'shard-manifest.json'));
   for (const entry of await readdir(shard, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    const source = join(shard, entry.name);
-    const names = new Set(await readdir(source));
+    const variant = join(shard, entry.name);
+    const names = new Set(await readdir(variant));
     if (!names.has('results.jsonl') || !names.has('run-summary.jsonl')) continue;
     await mkdir(join(destination, entry.name));
-    for (const name of ['results.jsonl', 'run-summary.jsonl']) await copy(join(source, name), join(destination, entry.name, name));
+    const results = join(variant, 'results.jsonl');
+    await source(results);
+    const lines = (await readFile(results, 'utf8')).split(/\r?\n/).filter((line) => line.trim());
+    const staged = join(destination, entry.name, 'results.jsonl');
+    await writeFile(staged, lines.map(projectTrial).join('\n') + (lines.length ? '\n' : ''), { flag: 'wx' });
+    files.push(staged);
+    await copy(join(variant, 'run-summary.jsonl'), join(destination, entry.name, 'run-summary.jsonl'));
   }
   return files;
 }

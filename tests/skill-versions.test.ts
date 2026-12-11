@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  experimentSkillVersions, parseSkillVersionPath, prepareSkillVersions, skillVersionPath,
+  experimentSkillVersions, parseSkillVersionPath, prepareSkillVersions, resolveSkillVersions, skillVersionPath,
 } from '../src/skill-versions.js';
 
 const directories: string[] = [];
@@ -88,5 +88,24 @@ describe('skill-version preparation from local Git', () => {
     await writeFile(join(root, 'plain.experiment.yaml'), 'variants: { a: { overrides: { skills: [skills/greeter] } } }\n');
     expect(await prepareSkillVersions(root, ['plain.experiment.yaml'])).toEqual([]);
     expect(await readdir(root)).not.toContain('.copilot');
+  });
+
+  it('accepts semver build tags, restores the ignore rule, keeps executable bits and resolves without writing', async () => {
+    const { root } = await repository();
+    await writeFile(join(root, 'skills', 'greeter', 'run.sh'), '#!/bin/sh\n');
+    git(root, 'add', '.');
+    git(root, 'update-index', '--chmod=+x', 'skills/greeter/run.sh');
+    git(root, 'commit', '-q', '-m', 'script');
+    git(root, 'tag', 'v1.0.0+build@1');
+    const version = skillVersionPath({ skill: 'skills/greeter', ref: 'v1.0.0+build@1' });
+    await writeFile(join(root, 'tag.experiment.yaml'), `variants: { a: { overrides: { skills: ["${version}"] } } }\n`);
+    const commit = git(root, 'rev-parse', 'v1.0.0+build@1');
+    expect(await resolveSkillVersions(root, ['tag.experiment.yaml'])).toEqual([{ path: version, commit }]);
+    expect(await readdir(root)).not.toContain('.copilot');
+    await mkdir(join(root, '.copilot', 'evals', 'skill-versions'), { recursive: true });
+    await writeFile(join(root, '.copilot', 'evals', 'skill-versions', '.gitignore'), '# emptied\n');
+    expect(await prepareSkillVersions(root, ['tag.experiment.yaml'])).toEqual([expect.objectContaining({ path: version, commit })]);
+    expect(await readFile(join(root, '.copilot', 'evals', 'skill-versions', '.gitignore'), 'utf8')).toBe('*\n');
+    if (process.platform !== 'win32') expect((await stat(join(root, version, 'run.sh'))).mode & 0o111).not.toBe(0);
   });
 });

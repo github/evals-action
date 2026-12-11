@@ -14,7 +14,7 @@ import { assertReportEvidence, postReport } from './reporter.js';
 import { acquireEngine, resolveRelease, sha256 } from './tooling.js';
 import { discoverReportArtifacts, discoverShardArtifacts, reportArtifactName, shardArtifactName, type ReportArtifact } from './artifacts.js';
 import { experimentRunId, mergeExperiment, runExperiments, stageShard } from './experiment.js';
-import { prepareSkillVersions } from './skill-versions.js';
+import { prepareSkillVersions, resolveSkillVersions } from './skill-versions.js';
 import { verifyRecordedRevision, verifyWorkflowRun, type WorkflowRunSource } from './workflow-run.js';
 
 const execute = promisify(execFile);
@@ -255,18 +255,20 @@ export async function runAction(): Promise<void> {
         report.command = 'run';
         report.selection = sha256(JSON.stringify([inputs.suite ?? '', inputs.evalPaths, inputs.tags, inputs.experiments]));
         const reportId = inputs.reportId;
-        const experimentId = (experiment: string) => experimentRunId(report.repository, positiveEnv('GITHUB_RUN_ID'), reportId, experiment);
+        const experimentId = (experiment: string, skillVersions: readonly { path: string; commit: string }[]) =>
+          experimentRunId(report.repository, positiveEnv('GITHUB_RUN_ID'), reportId, experiment, { revision: report.revision, skillVersions });
         if (merging) {
           const experiment = inputs.experiments[0]!;
+          const skillVersions = await resolveSkillVersions(cwd, inputs.experiments);
           const shards = await downloadShards(githubToken, nativeDirectory, reportId);
-          const operation = await mergeExperiment(engine, cwd, nativeDirectory, env, experiment, experimentId(experiment), shards);
+          const operation = await mergeExperiment(engine, cwd, nativeDirectory, env, experiment, experimentId(experiment, skillVersions), shards);
           nativeFiles.push(...operation.files);
           Object.assign(report, operation.result);
         } else {
           // Refresh skill versions from local Git before every run so a cached checkout cannot go stale.
-          await prepareSkillVersions(cwd, inputs.experiments);
+          const skillVersions = await prepareSkillVersions(cwd, inputs.experiments);
           const selected = inputs.experimentShard
-            ? { ...inputs.experimentShard, runId: experimentId(inputs.experiments[0]!) }
+            ? { ...inputs.experimentShard, runId: experimentId(inputs.experiments[0]!, skillVersions) }
             : undefined;
           const operation = await runExperiments(executionInputs, engine, cwd, nativeDirectory, env, selected);
           nativeFiles.push(...operation.files);

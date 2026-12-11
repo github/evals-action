@@ -408,12 +408,15 @@ example `origin/main` in CI.
 
 To shard one experiment, set `command: run` and `experiment-shard: i/n` in a
 matrix. Each shard uploads only its plan, its manifest and the per-variant
-results as an `evals-experiment-shard` artifact. A shard produces no report and
+results as an `evals-experiment-shard` artifact. Shard results keep grades and
+metrics but drop model output, events, grader evidence and workspace paths. A
+shard produces no report and
 no verdict. A later `command: merge` job with the same `report-id` and experiment
 picks, for each index, the latest attempt up to the current one. It requires
 every index from 1 to n, then merges and checks the verdict, and uploads the run
 artifact that `command: report` comments on. Shard run IDs are stable across
-reruns of failed jobs.
+reruns of failed jobs, and include the checkout commit and each skill version's
+commit, so shards built from different code never merge.
 
 ```yaml
 jobs:

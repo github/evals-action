@@ -81,6 +81,9 @@ export function parseInputs(read: InputReader): Inputs {
   if (experiments.length && (suite || evalPaths.length || tags.length)) {
     throw new Error('Input experiments cannot combine with suite, eval-paths, or tags. Use a separate step and report-id.');
   }
+  if (experiments.length && ['lint', 'plan'].includes(command)) {
+    throw new Error('Input experiments requires command all, run, or merge.');
+  }
   if (command === 'merge' && experiments.length !== 1) throw new Error('Command merge requires exactly one experiments path.');
   if (experimentShard && (command !== 'run' || experiments.length !== 1)) {
     throw new Error('Input experiment-shard requires command run with exactly one experiments path.');

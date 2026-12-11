@@ -10,6 +10,7 @@ import { sha256, type EngineIdentity } from '../src/tooling.js';
 
 const directories: string[] = [];
 const TIMEOUT_MS = 120_000;
+const noSkills = { revision: 'a'.repeat(40), skillVersions: [] };
 afterEach(async () => { for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true }); });
 
 const inputs = (overrides: Record<string, string> = {}) => parseInputs((key) => ({
@@ -50,11 +51,16 @@ async function files(directory: string, prefix = ''): Promise<string[]> {
 
 describe('experiment run ids', () => {
   it('are stable across attempts and distinct per report and experiment', () => {
-    const id = experimentRunId('owner/repo', 7, 'experiments', 'a.experiment.yaml');
+    const id = experimentRunId('owner/repo', 7, 'experiments', 'a.experiment.yaml', noSkills);
     expect(id).toMatch(/^[a-f0-9]{32}$/);
-    expect(experimentRunId('owner/repo', 7, 'experiments', 'a.experiment.yaml')).toBe(id);
-    expect(experimentRunId('owner/repo', 7, 'other', 'a.experiment.yaml')).not.toBe(id);
-    expect(experimentRunId('owner/repo', 8, 'experiments', 'a.experiment.yaml')).not.toBe(id);
+    expect(experimentRunId('owner/repo', 7, 'experiments', 'a.experiment.yaml', noSkills)).toBe(id);
+    expect(experimentRunId('owner/repo', 7, 'other', 'a.experiment.yaml', noSkills)).not.toBe(id);
+    expect(experimentRunId('owner/repo', 8, 'experiments', 'a.experiment.yaml', noSkills)).not.toBe(id);
+    expect(experimentRunId('owner/repo', 7, 'experiments', 'a.experiment.yaml', { ...noSkills, revision: 'b'.repeat(40) })).not.toBe(id);
+    const skills = (commit: string) => ({ ...noSkills, skillVersions: [{ path: 'b', commit: 'x' }, { path: 'a', commit }] });
+    expect(experimentRunId('owner/repo', 7, 'experiments', 'a.experiment.yaml', skills('1'))).not.toBe(experimentRunId('owner/repo', 7, 'experiments', 'a.experiment.yaml', skills('2')));
+    expect(experimentRunId('owner/repo', 7, 'experiments', 'a.experiment.yaml', skills('1')))
+      .toBe(experimentRunId('owner/repo', 7, 'experiments', 'a.experiment.yaml', { ...noSkills, skillVersions: [...skills('1').skillVersions].reverse() }));
   });
 });
 
@@ -78,7 +84,7 @@ describe('real Vally experiments, built-in mock executor, no models', () => {
 
   it('runs shards, stages only allowlisted files, and merges them into the unsharded verdict', async () => {
     const { project, output, engine, env } = await fixture();
-    const runId = experimentRunId('owner/repo', 1, 'experiments', 'mixed.experiment.yaml');
+    const runId = experimentRunId('owner/repo', 1, 'experiments', 'mixed.experiment.yaml', noSkills);
     const staged: string[] = [];
     for (const index of [1, 2]) {
       const shard = await runExperiments(inputs({ experiments: 'mixed.experiment.yaml', 'experiment-shard': `${index}/2` }),
@@ -91,6 +97,15 @@ describe('real Vally experiments, built-in mock executor, no models', () => {
         'control/results.jsonl', 'control/run-summary.jsonl', 'plan-snapshot.json', 'shard-manifest.json',
         'treatment/results.jsonl', 'treatment/run-summary.jsonl',
       ]);
+      for (const variant of ['control', 'treatment']) {
+        const records = (await readFile(join(destination, variant, 'results.jsonl'), 'utf8')).trim().split('\n')
+          .map((line) => JSON.parse(line) as Record<string, { output?: string; evidence?: string } | undefined>);
+        for (const record of records) {
+          expect(record).not.toHaveProperty('workspacePath');
+          if (record.trajectory) expect(record.trajectory.output).toBe('');
+          if (record.gradeResult?.evidence !== undefined) expect(record.gradeResult.evidence).toBe('');
+        }
+      }
       staged.push(destination);
     }
     const merged = await mergeExperiment(engine, project, output, env, 'mixed.experiment.yaml', runId, staged);
@@ -104,7 +119,7 @@ describe('real Vally experiments, built-in mock executor, no models', () => {
 
   it('merges a passing sharded experiment', async () => {
     const { project, output, engine, env } = await fixture();
-    const runId = experimentRunId('owner/repo', 1, 'experiments', 'passing.experiment.yml');
+    const runId = experimentRunId('owner/repo', 1, 'experiments', 'passing.experiment.yml', noSkills);
     const staged: string[] = [];
     for (const index of [1, 2]) {
       const shard = await runExperiments(inputs({ experiments: 'passing.experiment.yml', 'experiment-shard': `${index}/2` }),
@@ -117,7 +132,7 @@ describe('real Vally experiments, built-in mock executor, no models', () => {
 
   it('rejects incomplete manifests, missing variants and shard key mismatches instead of passing', async () => {
     const { project, output, engine, env } = await fixture();
-    const runId = experimentRunId('owner/repo', 1, 'experiments', 'passing.experiment.yml');
+    const runId = experimentRunId('owner/repo', 1, 'experiments', 'passing.experiment.yml', noSkills);
     const shard = await runExperiments(inputs({ experiments: 'passing.experiment.yml', 'experiment-shard': '1/1' }),
       engine, project, output, env, { index: 1, total: 1, runId });
     const pristine = join(output, 'pristine');
