@@ -140,3 +140,35 @@ describe('public inputs', () => {
     expect(action.runs).toEqual({ using: 'node24', main: 'dist/index.cjs' });
   });
 });
+
+describe('experiment inputs', () => {
+  const experiment = (values: Record<string, string>) => parseValues({ suite: '', command: 'run', ...values });
+  it('accepts literal yaml and yml experiment paths and a single-experiment shard', () => {
+    expect(experiment({ experiments: 'a.experiment.yaml\nsub dir/b.experiment.yml' }).experiments)
+      .toEqual(['a.experiment.yaml', 'sub dir/b.experiment.yml']);
+    expect(experiment({ experiments: 'a.experiment.yaml', 'experiment-shard': '2/3' }).experimentShard).toEqual({ index: 2, total: 3 });
+    expect(experiment({ command: 'merge', experiments: 'a.experiment.yaml' }).command).toBe('merge');
+    expect(experiment({ command: '', experiments: 'a.experiment.yaml', workers: '2' }).overrides).toEqual({ workers: 2 });
+  });
+  it.each([
+    [{ experiments: '../a.experiment.yaml' }, /project-relative/],
+    [{ experiments: '/a.experiment.yaml' }, /project-relative/],
+    [{ experiments: 'a.eval.yaml' }, /project-relative/],
+    [{ experiments: 'a.experiment.yaml\na.experiment.yaml' }, /distinct/],
+    [{ experiments: 'a.experiment.yaml', suite: 'smoke' }, /cannot combine/],
+    [{ experiments: 'a.experiment.yaml', tags: 'x=y' }, /cannot combine/],
+    [{ experiments: 'a.experiment.yaml', 'experiment-shard': '0/2' }, /i\/n/],
+    [{ experiments: 'a.experiment.yaml', 'experiment-shard': '3/2' }, /i\/n/],
+    [{ experiments: 'a.experiment.yaml', 'experiment-shard': '1/1000' }, /i\/n/],
+    [{ experiments: 'a.experiment.yaml\nb.experiment.yaml', 'experiment-shard': '1/2' }, /exactly one/],
+    [{ command: '', experiments: 'a.experiment.yaml', 'experiment-shard': '1/2' }, /exactly one/],
+    [{ command: 'merge', experiments: 'a.experiment.yaml\nb.experiment.yaml' }, /exactly one/],
+    [{ command: 'lint', experiments: 'a.experiment.yaml' }, /all, run, or merge/],
+    [{ command: 'plan', experiments: 'a.experiment.yaml' }, /all, run, or merge/],
+    [{ command: 'merge' }, /exactly one/],
+    [{ experiments: 'a.experiment.yaml', runs: '2' }, /workers/],
+    [{ command: 'merge', experiments: 'a.experiment.yaml', workers: '2' }, /merge/],
+  ])('rejects %j', (values, error) => {
+    expect(() => experiment(values as Record<string, string>)).toThrow(error);
+  });
+});

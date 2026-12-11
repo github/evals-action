@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { crc32, deflateRawSync } from 'node:zlib';
@@ -7,7 +7,8 @@ import { runAction } from '../src/action.js';
 import type { NativeResult } from '../src/native.js';
 import { renderReport, renderRunDiagnostics, structuredReport, type Report } from '../src/reporting.js';
 import type { Inputs } from '../src/inputs.js';
-import { reportArtifactName } from '../src/artifacts.js';
+import { reportArtifactName, shardArtifactName } from '../src/artifacts.js';
+import { experimentRunId } from '../src/experiment.js';
 
 const mocks = vi.hoisted(() => ({
   inputs: {} as Record<string, string>,
@@ -23,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   result: {} as NativeResult,
   lintResult: {} as NativeResult, nativeCommands: vi.fn(),
   fetch: vi.fn<typeof fetch>(),
+  prepare: vi.fn(async () => []), resolve: vi.fn(async () => []), experimentRun: vi.fn(), experimentMerge: vi.fn(),
 }));
 vi.mock('@actions/core', () => ({
   getInput: (key: string, options?: { trimWhitespace?: boolean }) => {
@@ -65,6 +67,31 @@ vi.mock('../src/native.js', async (importOriginal) => ({
     await writeFile(file, 'synthetic native transcript');
     return { result: inputs.command === 'lint' ? mocks.lintResult : mocks.result, files: [file] };
   },
+}));
+
+vi.mock('../src/skill-versions.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/skill-versions.js')>(),
+  prepareSkillVersions: mocks.prepare,
+  resolveSkillVersions: mocks.resolve,
+}));
+vi.mock('../src/experiment.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/experiment.js')>(),
+  runExperiments: async (...args: unknown[]) => {
+    mocks.experimentRun(...args);
+    const directory = args[3] as string;
+    if (!(args[5] as { index: number } | undefined)) return { result: mocks.result, files: [] };
+    const shard = join(directory, 'native-shard');
+    await mkdir(join(shard, 'control'), { recursive: true });
+    for (const file of ['plan-snapshot.json', 'shard-manifest.json', 'control/results.jsonl', 'control/run-summary.jsonl']) {
+      await writeFile(join(shard, file), '{}');
+    }
+    await writeFile(join(shard, 'control', 'raw-transcript.jsonl'), 'private');
+    return {
+      result: { outcome: 'not-run', completeness: 'partial', category: 'none', code: 'native-experiment-shard-complete', executed: 2 },
+      files: [], shard: { directory: shard, trials: 2 },
+    };
+  },
+  mergeExperiment: async (...args: unknown[]) => { mocks.experimentMerge(...args); return { result: mocks.result, files: [] }; },
 }));
 
 function zipReport(text: string, entryName = 'report.json'): Buffer {
@@ -1608,4 +1635,121 @@ it('does not post on manual dispatch or provide credentials to fork code', async
   expect(mocks.nativeCommands).not.toHaveBeenCalled();
   expect(mocks.acquire).not.toHaveBeenCalled();
   expect(mocks.post).not.toHaveBeenCalled();
+});
+
+it('runs experiments with native verdicts, refreshed skill versions, and no injected retry override', async () => {
+  mocks.inputs = { command: 'all', 'working-directory': '.', experiments: 'a.experiment.yaml\nb.experiment.yml', 'report-id': 'experiments', 'github-token': 'automatic' };
+  await runAction();
+  expect(mocks.prepare).toHaveBeenCalledWith(root, ['a.experiment.yaml', 'b.experiment.yml']);
+  expect(mocks.nativeCommands).toHaveBeenCalledTimes(1);
+  expect(mocks.nativeCommands.mock.calls[0]?.[0]).toMatchObject({ command: 'lint' });
+  const [inputs, , , , , shard] = mocks.experimentRun.mock.calls[0]!;
+  expect(inputs).toMatchObject({ command: 'run', overrides: {} });
+  expect(shard).toBeUndefined();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('native-verdict-failed'));
+  const run = (await uploadedReports()).find((report) => report.command === 'run');
+  expect(run).toMatchObject({ reportId: 'experiments', outcome: 'failed', code: 'native-verdict-failed' });
+  expect(run).not.toHaveProperty('suite');
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+});
+
+it('uploads only allowlisted shard evidence and no report or verdict for an experiment shard', async () => {
+  mocks.inputs = { command: 'run', 'working-directory': '.', experiments: 'a.experiment.yaml', 'experiment-shard': '1/2', 'report-id': 'experiments' };
+  mocks.prepare.mockResolvedValueOnce([{ skill: 's', ref: 'v1', path: 'p', commit: 'c'.repeat(40) }] as never);
+  await runAction();
+  const skillVersions = [{ path: 'p', commit: 'c'.repeat(40) }];
+  expect(mocks.experimentRun.mock.calls[0]?.[5]).toEqual({ index: 1, total: 2, runId: experimentRunId('o/r', 100, 'experiments', 'a.experiment.yaml', { revision: 'a'.repeat(40), skillVersions }) });
+  expect(mocks.upload).toHaveBeenCalledTimes(1);
+  const [name, files, directory] = mocks.upload.mock.calls[0]!;
+  expect(name).toMatch(/^evals-experiment-shard\.experiments\.1\.1-of-2\.[A-Za-z0-9_-]{6}$/);
+  expect(files.map((file) => file.slice(directory.length + 1))).toEqual(['shard.json']);
+  const bundle = JSON.parse(await readFile(files[0]!, 'utf8')) as { files: Record<string, string> };
+  expect(Object.keys(bundle.files).sort()).toEqual([
+    'control/results.jsonl', 'control/run-summary.jsonl', 'plan-snapshot.json', 'shard-manifest.json',
+  ]);
+  expect(await uploadedReports()).toEqual([]);
+  expect(mocks.setFailed).not.toHaveBeenCalled();
+  expect(mocks.setOutput).toHaveBeenCalledWith('shard-artifact-id', 123);
+  expect(mocks.setOutput).toHaveBeenCalledWith('outcome', 'not-run');
+  expect(mocks.setOutput).not.toHaveBeenCalledWith('artifact-id', expect.anything());
+  expect(mocks.post).not.toHaveBeenCalled();
+});
+
+it('fails a shard whose native run errors without uploading a report artifact', async () => {
+  mocks.inputs = { command: 'run', 'working-directory': '.', experiments: 'a.experiment.yaml', 'experiment-shard': '1/2' };
+  mocks.prepare.mockRejectedValueOnce(Object.assign(new (await import('../src/native.js')).NativeError('skill-version-ref-unresolved')));
+  await runAction();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('skill-version-ref-unresolved'));
+  expect(mocks.upload).not.toHaveBeenCalled();
+  expect(mocks.experimentRun).not.toHaveBeenCalled();
+});
+
+it('merges digest-verified shards from this run into one run report without credentials or skill preparation', async () => {
+  vi.stubEnv('GITHUB_RUN_ATTEMPT', '2');
+  mocks.inputs = {
+    command: 'merge', 'working-directory': '.', experiments: 'a.experiment.yaml', 'report-id': 'experiments',
+    'github-token': 'automatic', 'copilot-token': 'model-token',
+  };
+  const shard = (id: number, attempt: number, index: number) => ({
+    id, name: shardArtifactName('experiments', attempt, index, 2, 'ABC123'),
+    digest: `sha256:${String(id % 10).repeat(64)}`, expired: false, workflow_run: { id: 100 },
+  });
+  mocks.fetch.mockImplementation(async () => Response.json({ artifacts: [shard(11, 1, 1), shard(12, 1, 2), shard(22, 2, 2)] }));
+  const bundle = JSON.stringify({ schemaVersion: 1, files: { 'plan-snapshot.json': '{}', 'control/results.jsonl': '{}\n' } });
+  mocks.download.mockImplementation(async (_id: number, options: { path: string }) => {
+    await writeFile(join(options.path, 'shard.zip'), zipReport(bundle, 'shard.json'));
+    return { downloadPath: options.path, digestMismatch: false };
+  });
+  mocks.result = { ...mocks.result, outcome: 'passed', code: 'native-verdict-passed', passed: 1, failed: 0 };
+  const skillVersions = [{ path: 'p', commit: 'c'.repeat(40) }];
+  mocks.resolve.mockResolvedValueOnce(skillVersions as never);
+  await runAction();
+  expect(mocks.download.mock.calls.map(([id, options]) => [id, (options as { expectedHash: string }).expectedHash, (options as { skipDecompress?: boolean }).skipDecompress])).toEqual([
+    [11, `sha256:${'1'.repeat(64)}`, true], [22, `sha256:${'2'.repeat(64)}`, true],
+  ]);
+  const [, , , env, experiment, runId, directories] = mocks.experimentMerge.mock.calls[0]!;
+  expect(env).not.toHaveProperty('COPILOT_GITHUB_TOKEN');
+  expect([experiment, runId]).toEqual(['a.experiment.yaml', experimentRunId('o/r', 100, 'experiments', 'a.experiment.yaml', { revision: 'a'.repeat(40), skillVersions })]);
+  expect((directories as string[]).map((path) => path.split(/[\\/]/).at(-1))).toEqual(['shard-1-of-2', 'shard-2-of-2']);
+  expect(await readFile(join((directories as string[])[0]!, 'control', 'results.jsonl'), 'utf8')).toBe('{}\n');
+  expect(mocks.prepare).not.toHaveBeenCalled();
+  expect(mocks.nativeCommands).not.toHaveBeenCalled();
+  expect(mocks.setFailed).not.toHaveBeenCalled();
+  const [report] = await uploadedReports();
+  expect(report).toMatchObject({ command: 'run', reportId: 'experiments', outcome: 'passed', workflowRunAttempt: 2 });
+  expect(mocks.upload.mock.calls[0]?.[0]).toMatch(/^evals-report\.experiments\.run\.2\./);
+  expect(mocks.post).not.toHaveBeenCalled();
+});
+
+it('fails merge on a shard digest mismatch or missing shards without a verdict', async () => {
+  mocks.inputs = { command: 'merge', 'working-directory': '.', experiments: 'a.experiment.yaml', 'report-id': 'experiments', 'github-token': 't' };
+  mocks.fetch.mockImplementation(async () => Response.json({ artifacts: [{
+    id: 11, name: shardArtifactName('experiments', 1, 1, 1, 'ABC123'), digest: `sha256:${'1'.repeat(64)}`, expired: false, workflow_run: { id: 100 },
+  }] }));
+  mocks.download.mockImplementation(async (_id: number, options: { path: string }) => ({ downloadPath: options.path, digestMismatch: true }));
+  await runAction();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('experiment-shard-digest-mismatch'));
+  expect(mocks.experimentMerge).not.toHaveBeenCalled();
+  vi.clearAllMocks();
+  for (const files of [{ '../escape.jsonl': '{}' }, { 'control/raw-transcript.jsonl': 'private' }]) {
+    mocks.download.mockImplementationOnce(async (_id: number, options: { path: string }) => {
+      await writeFile(join(options.path, 'shard.zip'), zipReport(JSON.stringify({ schemaVersion: 1, files }), 'shard.json'));
+      return { downloadPath: options.path, digestMismatch: false };
+    });
+    await runAction();
+    expect(mocks.setFailed).toHaveBeenLastCalledWith(expect.stringContaining('experiment-shard-content-invalid'));
+  }
+  expect(mocks.experimentMerge).not.toHaveBeenCalled();
+  vi.clearAllMocks();
+  mocks.fetch.mockImplementation(async () => Response.json({ artifacts: [] }));
+  await runAction();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('experiment-shards-not-found'));
+  expect((await uploadedReports()).every((report) => report.outcome === 'error')).toBe(true);
+});
+
+it('rejects experiment selection in report mode', async () => {
+  mocks.inputs = { command: 'report', experiments: 'a.experiment.yaml', 'source-artifact-id': '1', 'source-artifact-digest': 'a'.repeat(64) };
+  await runAction();
+  expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('report-command-does-not-accept-execution-inputs'));
+  expect(mocks.download).not.toHaveBeenCalled();
 });

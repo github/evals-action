@@ -375,7 +375,8 @@ artifacts still fail verification.
 | --- | --- |
 | Omitted / `all` | Validate inputs, lint, run after successful lint, publish evidence, and update the PR comment. |
 | `lint` | Native whole-project lint. No selector or model credentials needed. Publishes a summary and artifact, without commenting. |
-| `run` | Native `vally eval --require-pass --output=jsonl ...`. Requires a suite, eval paths or tags. Publishes a summary and artifact, without commenting. |
+| `run` | Native `vally eval --require-pass --output=jsonl ...`. Requires a suite, eval paths or tags. Publishes a summary and artifact, without commenting. With `experiments`, runs `vally experiment run --require-pass` instead. |
+| `merge` | Downloads this run's `experiment-shard` artifacts for the same `report-id`, runs `vally experiment merge --require-pass`, and publishes a run artifact for `report`. Needs `actions: read`. |
 | `report` | Verify structured artifacts and write the report to the job summary. Only `pull_request` updates the sticky comment. Never installs Vally or runs a model. |
 | `plan` | Reserved and unsupported; fails explicitly, never runs an eval. |
 
@@ -386,15 +387,76 @@ paths and tags can combine using Vally's native syntax. Put native glob patterns
 in a suite rather than `eval-paths`. Lint ignores selectors with a warning;
 explicit lint rejects execution overrides.
 
+### Experiments
+
+`experiments` lists literal `*.experiment.yaml` or `*.experiment.yml` paths.
+Each one runs with `vally experiment run --require-pass`. Vally exits 0 when a
+grade fails unless `--require-pass` is set, so the Action never trusts the exit
+code alone. It reads Vally's run manifest and each variant's `results.jsonl` and
+`run-summary.jsonl`, then applies Vally's own outcome summarizer. The report
+shows one row per experiment, variant and eval.
+
+Experiments cannot be combined with a suite, eval paths or tags. To run both,
+use separate steps with separate report IDs, such as `evals` and `experiments`.
+Only the `workers` override applies to experiments.
+
+A variant can point at a skill version under
+`.copilot/evals/skill-versions/<skill path>/<encoded ref>/`. Before every run,
+the Action refreshes each referenced folder from local Git. It never fetches, so
+check out with `fetch-depth: 0`. Use the exact ref the experiment names, for
+example `origin/main` in CI.
+
+To shard one experiment, set `command: run` and `experiment-shard: i/n` in a
+matrix. Each shard uploads only its plan, its manifest and the per-variant
+results, bundled as one `shard.json` file in an `evals-experiment-shard`
+artifact. Shard results keep grades and
+metrics but drop model output, events, grader evidence and workspace paths. A
+shard produces no report and
+no verdict. A later `command: merge` job with the same `report-id` and experiment
+picks, for each index, the latest attempt up to the current one. It requires
+every index from 1 to n, then merges and checks the verdict, and uploads the run
+artifact that `command: report` comments on. Shard run IDs are stable across
+reruns of failed jobs, and include the checkout commit and each skill version's
+commit, so shards built from different code never merge.
+
+```yaml
+jobs:
+  shard:
+    strategy: { matrix: { shard: [1/2, 2/2] } }
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - uses: github/evals-action@v0
+        with:
+          command: run
+          working-directory: .
+          experiments: evals/model.experiment.yaml
+          experiment-shard: ${{ matrix.shard }}
+          report-id: experiments
+  merge:
+    needs: shard
+    permissions: { actions: read, contents: read }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: github/evals-action@v0
+        with:
+          command: merge
+          working-directory: .
+          experiments: evals/model.experiment.yaml
+          report-id: experiments
+```
+
 ## Inputs
 
 | Input | Meaning |
 | --- | --- |
-| `command` | Optional; defaults to `all`. Also `lint`, `run`, `report`; `plan` is unsupported. |
-| `working-directory` | Required for all/lint/run; project path relative to checkout, resolving inside it. Omit for report. |
+| `command` | Optional; defaults to `all`. Also `lint`, `run`, `merge`, `report`; `plan` is unsupported. |
+| `working-directory` | Required for all/lint/run/merge; project path relative to checkout, resolving inside it. Omit for report. |
 | `suite` | Native suite for all/run; mutually exclusive with paths/tags. |
 | `eval-paths` | Newline-separated literal paths for all/run. Spaces are preserved. No shell expansion. |
 | `tags` | Newline-separated native filters for all/run, e.g. `cost=free` or `flaky!=yes`. |
+| `experiments` | Newline-separated literal `*.experiment.yaml` / `*.experiment.yml` paths for all/run/merge. Exclusive with suite, paths and tags. See [Experiments](#experiments). |
+| `experiment-shard` | Optional `i/n` (n ≤ 999) for `run` with exactly one experiment. Sets outputs `shard-artifact-id` and `shard-artifact-digest`. |
 | `github-token` | Defaults to `${{ github.token }}`. Used for model auth and PR reporting in all; artifact discovery and PR commenting in report; not forwarded in explicit lint/run. Discovery requires `actions: read`. |
 | `source-workflow` | Required only for `workflow_run`, including `report`: the literal source workflow path, e.g. `.github/workflows/ci.yml`. Provenance checks use `github-token` and require `actions: read` and `contents: read`; PR execution also needs `pull-requests: read`. PR reporting validates the recorded GitHub test merge and base lineage; push sources require branch-only triggers at the source head. |
 | `copilot-token` | Optional explicit model token. Overrides automatic model auth in all; supports workflow-token auth in explicit run. |
