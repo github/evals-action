@@ -24,7 +24,7 @@ release-planner tests (`pnpm test:release`).
 The clean consumer-directory packaging control deliberately lacks artifact
 credentials and verifies invalid-input failure. Linux CI separately exercises
 the packaged Action with real Vally acquisition, native mock-executor pass/fail
-and lint, plus hosted artifact upload. Do not add model credentials to the
+and lint, plus hosted artifact upload and report download. Do not add model credentials to the
 model-free workflow or unit-test fixtures. The separate Copilot E2E workflow
 uses its automatic job token for the approved live example.
 
