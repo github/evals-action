@@ -1,0 +1,9 @@
+name: mixed
+evals: [pass.eval.yaml, fail.eval.yaml]
+vary: [/defaults/runs]
+baseline: control
+variants:
+  control: {}
+  treatment:
+    overrides:
+      runs: 2

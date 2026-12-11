@@ -82,7 +82,8 @@ export interface NativeResult {
 
 export function nativeArguments(inputs: Inputs, cwd: string, directory: string, runId: string): string[][] {
   if (inputs.command === 'plan') throw new NativeError('vally-plan-not-supported');
-  if (inputs.command === 'all' || inputs.command === 'report') throw new NativeError('command-requires-action-orchestration');
+  if (inputs.command === 'all' || inputs.command === 'report' || inputs.command === 'merge' ||
+      (inputs.command === 'run' && inputs.experiments.length)) throw new NativeError('command-requires-action-orchestration');
   if (inputs.command === 'lint') {
     if (Object.keys(inputs.overrides).length) throw new NativeError('vally-lint-does-not-support-execution-overrides');
     return [['lint', `--eval-spec=${resolve(cwd)}`]];
@@ -161,11 +162,11 @@ export const invokeVally: Invoke = async (engine, args, cwd, env, directory) => 
       };
       process.once('SIGINT', cancel);
       process.once('SIGTERM', cancel);
-      // Runs use the workflow's job timeout. Bound only version/lint control commands here.
-      const timeout = args[0] === 'eval' ? undefined : setTimeout(() => {
+      // Runs use the workflow's job timeout. Bound only version/lint/verdict control commands here.
+      const timeout = args[0] === 'eval' || args[0] === 'experiment' ? undefined : setTimeout(() => {
         timedOut = true;
         signalChild('SIGKILL');
-      }, args[0] === 'lint' ? 300_000 : 30_000);
+      }, args[0] === 'lint' || args[0] === 'verdict' ? 300_000 : 30_000);
       const cleanup = () => {
         process.off('SIGINT', cancel); process.off('SIGTERM', cancel);
         clearTimeout(timeout); clearTimeout(killTimer);
@@ -420,12 +421,10 @@ export function parseNativeEvidence(text: string, runId: string, exitCode: numbe
   return { ...base, outcome: 'passed', category: 'none', code: 'native-verdict-passed', passed: groups.filter((group) => group.trials > 0).length, failed: 0 };
 }
 
-export async function runNative(
-  inputs: Inputs, engine: EngineIdentity, cwd: string, directory: string, env: NodeJS.ProcessEnv,
-  invoke: Invoke = invokeVally,
-): Promise<{ result: NativeResult; files: string[] }> {
-  const runId = randomUUID();
-  const commands = nativeArguments(inputs, cwd, directory, runId);
+/** Confirms the executable is unchanged and reports the pinned version before any native work. */
+export async function verifyEngine(
+  engine: EngineIdentity, cwd: string, env: NodeJS.ProcessEnv, directory: string, invoke: Invoke = invokeVally,
+): Promise<ProcessResult> {
   if (sha256(await readFile(engine.entry)) !== engine.sha256) throw new NativeError('engine-executable-changed', 'dependency');
   const versionEnv: NodeJS.ProcessEnv = { ...inertEnvironment(env), HOME: env.HOME };
   if (!isTelemetryOptedOut(env)) {
@@ -434,8 +433,20 @@ export async function runNative(
     }
   }
   const version = await invoke(engine, ['--version'], cwd, versionEnv, directory);
+  if (!version.cancelled && (version.code !== 0 || (await readFile(version.stdout, 'utf8')).trim() !== engine.version)) {
+    throw new NativeError('native-version-mismatch', 'dependency');
+  }
+  return version;
+}
+
+export async function runNative(
+  inputs: Inputs, engine: EngineIdentity, cwd: string, directory: string, env: NodeJS.ProcessEnv,
+  invoke: Invoke = invokeVally,
+): Promise<{ result: NativeResult; files: string[] }> {
+  const runId = randomUUID();
+  const commands = nativeArguments(inputs, cwd, directory, runId);
+  const version = await verifyEngine(engine, cwd, env, directory, invoke);
   if (version.cancelled) return { result: { outcome: 'cancelled', completeness: 'partial', category: 'execution', code: 'native-cancelled' }, files: [version.stdout, version.stderr] };
-  if (version.code !== 0 || (await readFile(version.stdout, 'utf8')).trim() !== engine.version) throw new NativeError('native-version-mismatch', 'dependency');
   const files: string[] = [];
   let result: NativeResult = { outcome: 'validated', completeness: 'unknown', category: 'none', code: 'native-lint-validated', executed: 0 };
   for (const args of commands) {
