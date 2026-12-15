@@ -83,6 +83,20 @@ describe('skill-version preparation from local Git', () => {
     await expect(prepareSkillVersions(root, ['absent.experiment.yaml'])).rejects.toMatchObject({ code: 'experiment-file-invalid' });
   });
 
+  it('resolves nested experiment references from the experiment folder, as Vally does', async () => {
+    const { root, version } = await repository();
+    await mkdir(join(root, 'evals'));
+    await writeFile(join(root, 'evals', 'model.experiment.yaml'), [
+      'variants:',
+      `  a: { environment: { skills: ["../${version}"] } }`,
+      `  b: { environment: { skills: ["${skillVersionPath({ skill: 'skills/greeter', ref: 'main' })}"] } }`, '',
+    ].join('\n'));
+    expect(await experimentSkillVersions(root, 'evals/model.experiment.yaml')).toEqual([{ skill: 'skills/greeter', ref: 'release/v1' }]);
+    const prepared = await prepareSkillVersions(root, ['evals/model.experiment.yaml']);
+    expect(prepared).toEqual([expect.objectContaining({ commit: git(root, 'rev-parse', 'release/v1') })]);
+    expect(await readFile(join(root, version, 'SKILL.md'), 'utf8')).toBe('v1\n');
+  });
+
   it('leaves experiments without skill versions untouched', async () => {
     const { root } = await repository();
     await writeFile(join(root, 'plain.experiment.yaml'), 'variants: { a: { overrides: { skills: [skills/greeter] } } }\n');

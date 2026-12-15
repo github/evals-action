@@ -401,7 +401,9 @@ use separate steps with separate report IDs, such as `evals` and `experiments`.
 Only the `workers` override applies to experiments.
 
 A variant can point at a skill version under
-`.copilot/evals/skill-versions/<skill path>/<encoded ref>/`. Before every run,
+`.copilot/evals/skill-versions/<skill path>/<encoded ref>/` at the project root.
+Like other experiment paths, write it relative to the experiment file (for
+example `../.copilot/...` from `evals/`). Before every run,
 the Action refreshes each referenced folder from local Git. It never fetches, so
 check out with `fetch-depth: 0`. Use the exact ref the experiment names, for
 example `origin/main` in CI.
