@@ -51,6 +51,14 @@ PR-write permissions in one job, just like the simplest consumer setup.
 Default mode validates, lints, runs only after successful lint, and updates one
 sticky comment containing suite, native eval names, and lint/run statuses.
 Unit tests also cover explicit commands for users who choose isolated jobs.
+`tests/experiment.test.ts` qualifies `vally experiment run`, shards and
+`vally experiment merge` with the real CLI and mock executor, including
+tampered manifests, missing variants and shard-key mismatches. Experiment
+status always comes from native artifacts, never from the process exit code.
+Shard discovery is the one exception to same-attempt reuse. A rerun of failed
+jobs re-executes only the failed shards, so merge takes each index's latest
+attempt up to the current one. It requires one consistent total, every index,
+and an API-provided digest, and it refuses duplicates.
 Report discovery must remain scoped to the current workflow run and attempt,
 match the shared report identity and command, and verify the API-provided
 digest and downloaded report identity. Refuse ambiguous or missing evidence;

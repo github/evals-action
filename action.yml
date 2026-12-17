@@ -3,7 +3,7 @@ description: Acquire Vally and run native lint or evaluations with structured Gi
 author: GitHub
 inputs:
   command:
-    description: Default all validates, lints, and runs the selected evals. All and report update a PR comment on pull_request; other events use the job summary. Report verifies evidence without running evals. Plan is unsupported.
+    description: Default all validates, lints, and runs the selected evals or experiments. All and report update a PR comment on pull_request; other events use the job summary. Report verifies evidence without running evals. Merge combines the experiment-shard artifacts of this workflow run with vally experiment merge and uploads a run report. Plan is unsupported.
     default: all
   github-token:
     description: Automatic job token for Copilot and PR commenting in all mode, or artifact discovery and PR commenting in report mode. Discovery requires actions read. The all job token has combined permissions; use separate commands for isolation.
@@ -18,6 +18,10 @@ inputs:
     description: Newline-separated literal eval file paths for run. No shell glob expansion. Ignored for lint.
   tags:
     description: Newline-separated native tag selectors for run. Ignored for lint.
+  experiments:
+    description: Newline-separated project-relative *.experiment.yaml or *.experiment.yml paths for all, run, or merge. Runs vally experiment run with --require-pass; status comes from native experiment artifacts. Cannot combine with suite, eval-paths, or tags; use a separate step and report-id. Only the workers override applies. Skill versions under .copilot/evals/skill-versions are refreshed from local Git first, so check out the referenced history (fetch-depth 0).
+  experiment-shard:
+    description: Optional i/n for command run with exactly one experiment. Uploads an evals-experiment-shard artifact instead of a report; a later merge step with the same report-id and experiment produces the verdict.
   vally-version:
     description: Default latest resolves the npm latest stable release once per job. Use an exact stable version to pin Vally. Native command and evidence contracts are verified at runtime.
     default: latest
@@ -85,6 +89,10 @@ outputs:
     description: SHA-256 digest of the companion lint artifact in all mode.
   native-diagnostics-path:
     description: Local native output directory. Raw logs are uploaded only when upload-transcripts is true.
+  shard-artifact-id:
+    description: Uploaded experiment shard artifact identifier; set only for experiment-shard runs.
+  shard-artifact-digest:
+    description: SHA-256 digest of the uploaded experiment shard artifact.
 runs:
   using: node24
   main: dist/index.cjs

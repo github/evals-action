@@ -1,12 +1,15 @@
-export type Command = 'all' | 'lint' | 'plan' | 'run' | 'report';
+export type Command = 'all' | 'lint' | 'plan' | 'run' | 'merge' | 'report';
 export const DEFAULT_VALLY_VERSION = 'latest';
 export type InputReader = (name: string) => string;
+export interface ExperimentShard { index: number; total: number }
 export interface Inputs {
   command: Command;
   workingDirectory: string;
   suite?: string;
   evalPaths: string[];
   tags: string[];
+  experiments: string[];
+  experimentShard?: ExperimentShard;
   vallyVersion: string;
   overrides: { model?: string; runs?: number; workers?: number; timeout?: number; maxRetries?: number };
   reportId: string;
@@ -51,15 +54,42 @@ export function parseInputs(read: InputReader): Inputs {
   };
   const lines = (name: string) => text(name).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const commandValue = text('command') || 'all';
-  if (!['all', 'lint', 'plan', 'run', 'report'].includes(commandValue)) throw new Error('Invalid command; use all, lint, plan, run, or report.');
+  if (!['all', 'lint', 'plan', 'run', 'merge', 'report'].includes(commandValue)) {
+    throw new Error('Invalid command; use all, lint, plan, run, merge, or report.');
+  }
   const command = commandValue as Command;
   const workingDirectory = raw('working-directory');
   if (command !== 'report' && !workingDirectory) throw new Error('Input working-directory is required.');
   const suite = text('suite');
   const evalPaths = raw('eval-paths').split(/\r?\n/).filter((line) => line !== '');
   const tags = lines('tags');
-  if (command !== 'lint' && command !== 'report' && !suite && !evalPaths.length && !tags.length) {
-    throw new Error('Explicit suite, eval-paths, or tags selection is required.');
+  const experiments = lines('experiments');
+  for (const path of experiments) {
+    const segments = path.split(/[\\/]/);
+    if (/^(?:[\\/]|[A-Za-z]:)/.test(path) || segments.some((segment) => segment === '..') ||
+        !/\.experiment\.ya?ml$/.test(path) || new Set(experiments).size !== experiments.length) {
+      throw new Error('Input experiments must list distinct project-relative *.experiment.yaml or *.experiment.yml paths.');
+    }
+  }
+  const shardValue = text('experiment-shard');
+  let experimentShard: ExperimentShard | undefined;
+  if (shardValue) {
+    const match = /^([1-9]\d{0,2})\/([1-9]\d{0,2})$/.exec(shardValue);
+    if (!match || Number(match[1]) > Number(match[2])) throw new Error('Input experiment-shard must be i/n with 1 <= i <= n <= 999.');
+    experimentShard = { index: Number(match[1]), total: Number(match[2]) };
+  }
+  if (experiments.length && (suite || evalPaths.length || tags.length)) {
+    throw new Error('Input experiments cannot combine with suite, eval-paths, or tags. Use a separate step and report-id.');
+  }
+  if (experiments.length && ['lint', 'plan'].includes(command)) {
+    throw new Error('Input experiments requires command all, run, or merge.');
+  }
+  if (command === 'merge' && experiments.length !== 1) throw new Error('Command merge requires exactly one experiments path.');
+  if (experimentShard && (command !== 'run' || experiments.length !== 1)) {
+    throw new Error('Input experiment-shard requires command run with exactly one experiments path.');
+  }
+  if (['all', 'plan', 'run'].includes(command) && !suite && !evalPaths.length && !tags.length && !experiments.length) {
+    throw new Error('Explicit suite, eval-paths, tags, or experiments selection is required.');
   }
   const vallyVersion = text('vally-version') || DEFAULT_VALLY_VERSION;
   if (vallyVersion !== 'latest' && !exactVersion(vallyVersion)) throw new Error('vally-version must be latest or an exact stable version.');
@@ -126,8 +156,12 @@ export function parseInputs(read: InputReader): Inputs {
     const value = integer(input, minimum);
     if (value !== undefined) overrides[key] = value;
   }
+  if (experiments.length && Object.keys(overrides).some((key) => key !== 'workers' || command === 'merge')) {
+    throw new Error('Experiments support only the workers override, and merge accepts no execution overrides.');
+  }
   return {
-    command, workingDirectory, ...(suite ? { suite } : {}), evalPaths, tags, vallyVersion, overrides,
+    command, workingDirectory, ...(suite ? { suite } : {}), evalPaths, tags, experiments,
+    ...(experimentShard ? { experimentShard } : {}), vallyVersion, overrides,
     reportId, ...(sourceWorkflow ? { sourceWorkflow } : {}), ...(sourceArtifactId !== undefined ? { sourceArtifactId } : {}),
     ...(sourceArtifactDigest ? { sourceArtifactDigest } : {}),
     ...(lintArtifactId !== undefined ? { lintArtifactId, lintArtifactDigest } : {}),

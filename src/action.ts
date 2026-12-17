@@ -12,7 +12,9 @@ import { parseStructuredReport, renderReport, renderRunDiagnostics, structuredRe
 import { githubClient, ReportingError, takeReportToken, takeSecretInput } from './github.js';
 import { assertReportEvidence, postReport } from './reporter.js';
 import { acquireEngine, resolveRelease, sha256 } from './tooling.js';
-import { discoverReportArtifacts, extractSingleFileFromZip, reportArtifactName, type ReportArtifact } from './artifacts.js';
+import { discoverReportArtifacts, discoverShardArtifacts, extractSingleFileFromZip, reportArtifactName, shardArtifactName, type ReportArtifact } from './artifacts.js';
+import { experimentRunId, mergeExperiment, packShard, runExperiments, SHARD_BUNDLE, stageShard, unpackShard } from './experiment.js';
+import { prepareSkillVersions, resolveSkillVersions } from './skill-versions.js';
 import { verifyRecordedRevision, verifyWorkflowRun, type WorkflowRunSource } from './workflow-run.js';
 
 const execute = promisify(execFile);
@@ -31,7 +33,7 @@ export async function runAction(): Promise<void> {
     repository: process.env.GITHUB_REPOSITORY ?? 'unknown/unknown',
     workflowRunId: Number(process.env.GITHUB_RUN_ID ?? 0), workflowRunAttempt: Number(process.env.GITHUB_RUN_ATTEMPT ?? 0),
     sourceJob: process.env.GITHUB_JOB ?? 'unknown', selection: '0'.repeat(64),
-    command: allMode ? 'lint' : requestedCommand, outcome: 'error', completeness: 'unknown',
+    command: allMode ? 'lint' : requestedCommand === 'merge' ? 'run' : requestedCommand, outcome: 'error', completeness: 'unknown',
     revision: 'unknown',
     category: 'configuration', code: 'invalid-input-or-context',
   };
@@ -41,6 +43,7 @@ export async function runAction(): Promise<void> {
   let baseline: Evidence | undefined;
   const nativeFiles: string[] = [];
   let nativeDirectory: string | undefined;
+  let shard: { directory: string; files: string[] } | undefined;
   try {
     if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Only Linux x64 runners are supported.');
     const payload: unknown = JSON.parse(await readFile(requiredEnv('GITHUB_EVENT_PATH'), 'utf8'));
@@ -88,7 +91,8 @@ export async function runAction(): Promise<void> {
     } else if (inputs.sourceWorkflow) throw new NativeError('source-workflow-requires-workflow-run', 'configuration');
     if (reportMode) {
       if (copilotToken || inputs.credentialEnv.length || inputs.suite || inputs.evalPaths.length || inputs.tags.length ||
-          Object.keys(inputs.overrides).length || inputs.uploadTranscripts || inputs.workingDirectory) {
+          Object.keys(inputs.overrides).length || inputs.uploadTranscripts || inputs.workingDirectory ||
+          inputs.experiments.length) {
         throw new NativeError('report-command-does-not-accept-execution-inputs', 'configuration');
       }
       let primary: { id: number; digest: string; reportId: string | readonly string[]; command?: 'lint' | 'run' };
@@ -188,13 +192,16 @@ export async function runAction(): Promise<void> {
     const home = join(nativeDirectory, 'home');
     await mkdir(home, { mode: 0o700 });
     const correlationId = randomUUID();
+    const experimentMode = inputs.experiments.length > 0;
+    const merging = inputs.command === 'merge';
+    // Experiments accept only the workers override; the experiment definition owns retries.
     const executionInputs: Inputs = allMode
-      ? { ...inputs, command: 'run', overrides: { maxRetries: 0, ...inputs.overrides } }
+      ? { ...inputs, command: 'run', overrides: experimentMode ? inputs.overrides : { maxRetries: 0, ...inputs.overrides } }
       : inputs;
     // Validate selection and credentials before acquisition or lint effects.
-    nativeArguments(executionInputs, cwd, nativeDirectory, 'selection-check');
-    const env = nativeEnvironment(executionInputs, process.env, home, allMode ? '' : reportToken,
-      copilotToken || (allMode && inputs.credentialEnv.length === 0 ? githubToken : ''), correlationId);
+    if (!experimentMode) nativeArguments(executionInputs, cwd, nativeDirectory, 'selection-check');
+    const env = nativeEnvironment(executionInputs, process.env, home, allMode || merging ? '' : reportToken,
+      merging ? '' : copilotToken || (allMode && inputs.credentialEnv.length === 0 ? githubToken : ''), correlationId);
     const tools = join(requiredEnv('RUNNER_TEMP'), `evals-tools-${sha256(JSON.stringify([
       requiredEnv('GITHUB_RUN_ID'), requiredEnv('GITHUB_RUN_ATTEMPT'), requiredEnv('GITHUB_JOB'),
     ]))}`);
@@ -244,13 +251,42 @@ export async function runAction(): Promise<void> {
       delete report.turns;
       delete report.durationMs;
       delete report.tokens;
-      if (executionInputs.command === 'run') {
-        report.selection = sha256(JSON.stringify([inputs.suite ?? '', inputs.evalPaths, inputs.tags]));
-        if (inputs.suite) report.suite = inputs.suite;
+      if (experimentMode) {
+        report.command = 'run';
+        report.selection = sha256(JSON.stringify([inputs.suite ?? '', inputs.evalPaths, inputs.tags, inputs.experiments]));
+        const reportId = inputs.reportId;
+        const experimentId = (experiment: string, skillVersions: readonly { path: string; commit: string }[]) =>
+          experimentRunId(report.repository, positiveEnv('GITHUB_RUN_ID'), reportId, experiment, { revision: report.revision, skillVersions });
+        if (merging) {
+          const experiment = inputs.experiments[0]!;
+          const skillVersions = await resolveSkillVersions(cwd, inputs.experiments);
+          const shards = await downloadShards(githubToken, nativeDirectory, reportId);
+          const operation = await mergeExperiment(engine, cwd, nativeDirectory, env, experiment, experimentId(experiment, skillVersions), shards);
+          nativeFiles.push(...operation.files);
+          Object.assign(report, operation.result);
+        } else {
+          // Refresh skill versions from local Git before every run so a cached checkout cannot go stale.
+          const skillVersions = await prepareSkillVersions(cwd, inputs.experiments);
+          const selected = inputs.experimentShard
+            ? { ...inputs.experimentShard, runId: experimentId(inputs.experiments[0]!, skillVersions) }
+            : undefined;
+          const operation = await runExperiments(executionInputs, engine, cwd, nativeDirectory, env, selected);
+          nativeFiles.push(...operation.files);
+          Object.assign(report, operation.result);
+          if (operation.shard) {
+            const staged = join(nativeDirectory, `shard-staged-${randomUUID()}`);
+            shard = { directory: staged, files: [await packShard(staged, await stageShard(operation.shard.directory, staged))] };
+          }
+        }
+      } else {
+        if (executionInputs.command === 'run') {
+          report.selection = sha256(JSON.stringify([inputs.suite ?? '', inputs.evalPaths, inputs.tags]));
+          if (inputs.suite) report.suite = inputs.suite;
+        }
+        const operation = await runNative(executionInputs, engine, cwd, nativeDirectory, env);
+        nativeFiles.push(...operation.files);
+        Object.assign(report, operation.result);
       }
-      const operation = await runNative(executionInputs, engine, cwd, nativeDirectory, env);
-      nativeFiles.push(...operation.files);
-      Object.assign(report, operation.result);
     }
   } catch (error) {
     report.outcome = 'error';
@@ -269,12 +305,30 @@ export async function runAction(): Promise<void> {
   }
   if (nativeDirectory) core.setOutput('native-diagnostics-path', nativeDirectory);
   let artifactId: number | undefined;
-  try {
-    const artifact = await uploadReport(report, inputs?.retentionDays ?? 7);
-    artifactId = artifact.id;
-    publishArtifactOutputs(artifact);
-  } catch {
-    core.setFailed('Required structured reporting failed: artifact upload did not complete.');
+  if (inputs?.experimentShard) {
+    // A shard is not a verdict: it publishes only allowlisted native evidence for merge, never a report artifact.
+    if (shard) {
+      try {
+        const { index, total } = inputs.experimentShard;
+        const uploaded = await new DefaultArtifactClient().uploadArtifact(
+          shardArtifactName(inputs.reportId, report.workflowRunAttempt, index, total, shard.directory.slice(-6)),
+          shard.files, shard.directory, { retentionDays: inputs.retentionDays },
+        );
+        if (!uploaded.id || !uploaded.digest) throw new Error('Shard artifact identity is missing.');
+        core.setOutput('shard-artifact-id', uploaded.id);
+        core.setOutput('shard-artifact-digest', uploaded.digest);
+      } catch {
+        core.setFailed('Required experiment shard upload failed; the merge step cannot produce a verdict.');
+      }
+    }
+  } else {
+    try {
+      const artifact = await uploadReport(report, inputs?.retentionDays ?? 7);
+      artifactId = artifact.id;
+      publishArtifactOutputs(artifact);
+    } catch {
+      core.setFailed('Required structured reporting failed: artifact upload did not complete.');
+    }
   }
   await writeSummary(report, artifactId, report.command === 'run' ? companion : undefined);
   if (allMode && pullNumber !== undefined) {
@@ -298,6 +352,37 @@ export async function runAction(): Promise<void> {
       core.warning('Optional transcript upload failed. The native operation outcome is unchanged.');
     }
   }
+}
+
+const SHARD_BUNDLE_BYTES = 128 * 1024 * 1024;
+
+async function downloadShards(token: string, directory: string, reportId: string): Promise<string[]> {
+  const shards = await discoverShardArtifacts(githubClient(token, requiredEnv('RUNNER_TEMP')), {
+    repository: requiredEnv('GITHUB_REPOSITORY'), runId: positiveEnv('GITHUB_RUN_ID'),
+    attempt: positiveEnv('GITHUB_RUN_ATTEMPT'), reportId,
+  });
+  const client = new DefaultArtifactClient();
+  const directories: string[] = [];
+  for (const shard of shards) {
+    const archive = join(directory, `shard-${shard.index}-of-${shard.total}-download`);
+    const path = join(directory, `shard-${shard.index}-of-${shard.total}`);
+    await mkdir(archive);
+    await mkdir(path);
+    const download = await client.downloadArtifact(shard.id, { path: archive, expectedHash: `sha256:${shard.digest}`, skipDecompress: true });
+    if (download.digestMismatch || download.downloadPath !== archive) throw new NativeError('experiment-shard-digest-mismatch', 'evidence');
+    const entries = await readdir(archive);
+    if (entries.length !== 1) throw new NativeError('experiment-shard-content-invalid', 'evidence');
+    let content: string;
+    try {
+      const file = await containedFile(archive, entries[0]!, SHARD_BUNDLE_BYTES + 65_536);
+      content = extractSingleFileFromZip(await readFile(file), SHARD_BUNDLE, SHARD_BUNDLE_BYTES);
+    } catch {
+      throw new NativeError('experiment-shard-content-invalid', 'evidence');
+    }
+    await unpackShard(content, path);
+    directories.push(path);
+  }
+  return directories;
 }
 
 function reportPrefix(id: string): string { return id.replace(/-(?:lint|run)$/, ''); }

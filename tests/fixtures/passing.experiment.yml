@@ -1,0 +1,9 @@
+name: passing
+evals: [pass.eval.yaml]
+vary: [/defaults/runs]
+baseline: control
+variants:
+  control: {}
+  treatment:
+    overrides:
+      runs: 2
