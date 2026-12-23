@@ -106,12 +106,16 @@ describe('real Vally experiments, built-in mock executor, no models', () => {
           expect(record).not.toHaveProperty('workspacePath');
           if (record.trajectory) expect(record.trajectory.output).toBe('');
           if (record.gradeResult?.evidence !== undefined) expect(record.gradeResult.evidence).toBe('');
+          expect(JSON.stringify(record)).not.toContain('intentionally-absent');
         }
       }
       staged.push(unpacked);
     }
     const merged = await mergeExperiment(engine, project, output, env, 'mixed.experiment.yaml', runId, staged);
     expect(merged.result).toMatchObject({ outcome: 'failed', code: 'native-verdict-failed', executed: 6, passed: 2, failed: 2 });
+    expect(merged.result.groups?.flatMap(group => group.failures ?? []).filter(row => row.grader === 'check-greeting'))
+      .toEqual([{ stimulus: 'greeting', grader: 'check-greeting', trials: [1] },
+        { stimulus: 'greeting', grader: 'check-greeting', trials: [1, 2] }]);
 
     const missing = await mergeExperiment(engine, project, output, env, 'mixed.experiment.yaml', runId, staged.slice(0, 1));
     expect(missing.result.outcome).toBe('error');

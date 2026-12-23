@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { copyFile, lstat, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { ExperimentShard, Inputs } from './inputs.js';
-import { invokeVally, NativeError, parseNativeEvidence, verifyEngine, type Invoke, type NativeResult } from './native.js';
+import { graderIdentity, invokeVally, NativeError, parseNativeEvidence, verifyEngine, type Invoke, type NativeResult } from './native.js';
 import { inertEnvironment } from './policy.js';
 import { sha256, type EngineIdentity } from './tooling.js';
 
@@ -265,8 +265,7 @@ export async function mergeExperiment(
 }
 
 const gradeKeys = [
-  'name', 'kind', 'passed', 'score', 'status', 'mustPass', 'timestamp', 'weight', 'threshold', 'label', 'graderType',
-  'stimulusName', 'trajectoryId',
+  'kind', 'passed', 'score', 'status', 'mustPass', 'timestamp', 'weight', 'threshold', 'label', 'stimulusName', 'trajectoryId',
 ] as const;
 const metadataKeys = ['model', 'executor', 'startedAt', 'completedAt'] as const;
 
@@ -280,7 +279,10 @@ function pick(source: Record<string, unknown>, keys: readonly string[]): Record<
 function projectGrade(grade: unknown): unknown {
   if (!grade || typeof grade !== 'object' || Array.isArray(grade)) return grade;
   const source = grade as Record<string, unknown>;
-  const projected = pick(source, gradeKeys);
+  const { configuredName, graderType } = graderIdentity(source);
+  const projected: Record<string, unknown> = {
+    ...pick(source, gradeKeys), configuredName, graderType, name: configuredName ?? graderType ?? 'grade',
+  };
   if (typeof source.evidence === 'string') projected.evidence = '';
   if (Array.isArray(source.details)) projected.details = source.details.map(projectGrade);
   return projected;

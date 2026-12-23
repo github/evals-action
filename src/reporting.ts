@@ -22,7 +22,11 @@ export interface ReportTokens {
   output?: number;
   total: number;
 }
+export const maxFailureRows = 50;
+export const maxFailureTrials = 20;
 export interface ReportGroup {
+  failures?: { stimulus: string; grader: string; trials: number[]; omitted?: number }[];
+  omittedFailures?: number;
   identity: string;
   name?: string;
   model?: string;
@@ -456,6 +460,28 @@ export function renderComparisonSection(
   return Buffer.byteLength(result, 'utf8') <= maxBytes ? result : summaryTable;
 }
 
+function renderFailures(groups: ReportGroup[], budget = 12_000): string {
+  let body = '';
+  let omitted = 0;
+  for (const group of groups) {
+    omitted += group.omittedFailures ?? 0;
+    let previous = '';
+    for (const failure of group.failures ?? []) {
+      const { stimulus, grader, trials } = failure;
+      const model = group.model ? ` (${escapeMarkdown(group.model)})` : '';
+      const heading = previous === stimulus ? '' :
+        `- **${escapeMarkdown(group.name ?? group.identity.slice(0, 12))}${model} / ${escapeMarkdown(stimulus)}**\n`;
+      const row = heading + `  - ${escapeMarkdown(grader)}: trial${trials.length === 1 ? '' : 's'} ${trials.join(', ')}` +
+        (failure.omitted ? ` (${failure.omitted} more trials omitted)` : '') + '\n';
+      if (Buffer.byteLength(body + row) > budget) { omitted++; continue; }
+      body += row;
+      previous = stimulus;
+    }
+  }
+  return body || omitted ? `### Failed graders\n\n${body}` +
+    (omitted ? `\n${omitted} more grader rows omitted.\n` : '') + '\n' : '';
+}
+
 export function renderSummary(report: Report, baseline?: Report): string {
   const metrics = [
     ...(report.turns !== undefined ? [`Turns: ${report.turns}.`] : []),
@@ -479,6 +505,7 @@ export function renderSummary(report: Report, baseline?: Report): string {
     (report.groups?.length ? '\n| Eval | Trials executed | Stimuli run | Skipped | Native verdict |\n| --- | --- | --- | --- | --- |\n' +
       report.groups.slice(0, 100).map((group) => `| ${escapeMarkdown(group.name ?? group.identity.slice(0, 12))} | ${group.trials} | ${group.stimuliRun} | ${group.skipped} | ${group.trials === 0 ? 'not-run' : group.passed ? 'passed' : 'failed'} |`).join('\n') +
       (report.groups.length > 100 ? `\n\n${report.groups.length - 100} further groups are available in the structured artifact.` : '') + '\n' : '') +
+    renderFailures(report.groups ?? []) +
     (report.groups && hasQualityDetails(report.groups)
       ? '\n' + renderQualitySection('## Quality and token usage', report.groups) + '\n'
       : '') +
@@ -524,6 +551,7 @@ export function renderReport(
   if (!evaluation) return `# Evals: ${status}\n\n${detailsBody}`;
   if (!baseline) {
     let output = `# Evals: ${status}\n\n${detailsBody}`;
+    output += renderFailures(rows, Math.min(12_000, 56_000 - Buffer.byteLength(output)));
     if (rows.length && hasQualityDetails(rows)) {
       const maxQualityBytes = Math.min(16_000, Math.max(0, 57_500 - Buffer.byteLength(output, 'utf8')));
       const quality = renderQualitySection('### Quality & token summary', rows, 25, maxQualityBytes);
@@ -533,11 +561,12 @@ export function renderReport(
   }
 
   const { overallVerdict, markdown: verdictTable } = renderVerdictSummaryTable(baseline.report, evaluation, 25);
-  const header = `# Evals: ${overallVerdict} (${status})\n\n` +
+  let header = `# Evals: ${overallVerdict} (${status})\n\n` +
     (verdictTable ? `${verdictTable}\n\n` : '') +
     (['error', 'failed', 'cancelled'].includes(evaluation.outcome) ? `Diagnostic: ${escapeMarkdown(evaluation.code)}.\n\n` : '') +
     (evaluation.outcome === 'not-run' ? '**Not an evaluation pass.**\n\n' : '');
 
+  header += renderFailures(rows, Math.min(12_000, 55_000 - Buffer.byteLength(header + detailsBody)));
   let telemetry = detailsBody;
   if (rows.length && hasQualityDetails(rows)) {
     const maxQualityBytes = Math.min(16_000, Math.max(0, 56_000 - Buffer.byteLength(header + telemetry, 'utf8')));
@@ -614,10 +643,14 @@ export function structuredReport(report: Report): string {
     } } : {}),
     ...(report.nativeRunId ? { nativeRunId: report.nativeRunId } : {}),
     ...(report.groups ? { groups: report.groups.map(({
-      identity, name, model, passed, trials, stimuliRun, stimuliTotal, skipped,
+      identity, name, model, passed, trials, stimuliRun, stimuliTotal, skipped, failures, omittedFailures,
       overallScore, threshold, turns, durationMs, tokens,
     }) => ({
       identity,
+      ...(failures ? { failures: failures.map(({ stimulus, grader, trials, omitted }) => ({
+        stimulus, grader, trials, omitted,
+      })) } : {}),
+      ...(omittedFailures ? { omittedFailures } : {}),
       ...(includeGroupNames && name ? { name } : {}),
       ...(includeGroupNames && model ? { model } : {}),
       passed,
@@ -715,6 +748,24 @@ function tokensEqual(left: ReportTokens | undefined, right: ReportTokens | undef
   return left.total === right.total && left.input === right.input && left.output === right.output;
 }
 
+function parseFailures(value: unknown, trials: number): NonNullable<ReportGroup['failures']> {
+  if (!Array.isArray(value) || !value.length || value.length > maxFailureRows) throw new Error('Invalid grader rows.');
+  return value.map(entry => {
+    const row = record(entry);
+    const stimulus = string(row.stimulus, 'stimulus');
+    const grader = string(row.grader, 'grader');
+    const omitted = row.omitted === undefined ? 0 : positive(row.omitted, 'omitted');
+    if (Object.keys(row).some(key => !['stimulus', 'grader', 'trials', 'omitted'].includes(key)) ||
+        !stimulus.trim() || stimulus.length > 256 || /[\r\n]/.test(stimulus) ||
+        !/^(?:[a-z0-9][a-z0-9-]{0,59}|[\w.-]{1,128} \([1-9]\d{0,15}\))$/.test(grader) ||
+        !Array.isArray(row.trials) || !row.trials.length || row.trials.length > maxFailureTrials ||
+        row.trials.length + omitted > trials) throw new Error('Invalid grader row.');
+    const numbers = row.trials.map(n => positive(n, 'trial'));
+    if (numbers.some((n, i) => i > 0 && n <= numbers[i - 1]!)) throw new Error('Invalid grader trial order.');
+    return { stimulus, grader, trials: numbers, ...(omitted ? { omitted } : {}) };
+  });
+}
+
 export function parseStructuredReport(text: string, expected: ReportExpectation): Report {
   if (Buffer.byteLength(text, 'utf8') > 1_000_000) throw new Error('Structured report exceeds maximum size.');
   let raw: Record<string, unknown>;
@@ -797,11 +848,12 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
   let groups: Report['groups'];
   if (raw.groups !== undefined) {
     if (!Array.isArray(raw.groups) || raw.groups.length > 1000) throw new Error('Invalid structured report groups.');
+    let failureRows = 0;
     groups = raw.groups.map((entry) => {
       const value = record(entry);
       if (Object.keys(value).some((key) => ![
         'identity', 'name', 'model', 'passed', 'trials', 'stimuliRun', 'stimuliTotal', 'skipped',
-        'overallScore', 'threshold', 'turns', 'durationMs', 'tokens',
+        'overallScore', 'threshold', 'turns', 'durationMs', 'tokens', 'failures', 'omittedFailures',
       ].includes(key)) || typeof value.passed !== 'boolean') throw new Error('Invalid structured report group.');
       const name = value.name === undefined ? undefined : string(value.name, 'group.name');
       if (name !== undefined && (name.length > 256 || /[\r\n]/.test(name))) {
@@ -812,6 +864,12 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
         throw new Error('Invalid structured report group model.');
       }
       const trials = count(value.trials, 'group.trials');
+      const failures = value.failures === undefined ? undefined : parseFailures(value.failures, trials);
+      const omittedFailures = value.omittedFailures === undefined ? 0 : positive(value.omittedFailures, 'omittedFailures');
+      failureRows += failures?.length ?? 0;
+      if (failureRows > maxFailureRows || ((failures || omittedFailures) && (value.passed || !trials))) {
+        throw new Error('Invalid structured report grader failures.');
+      }
       const stimuliRun = count(value.stimuliRun, 'group.stimuliRun');
       const stimuliTotal = count(value.stimuliTotal, 'group.stimuliTotal');
       const skipped = count(value.skipped, 'group.skipped');
@@ -833,6 +891,8 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
       }
       return {
         identity: string(value.identity, 'group.identity', /^[a-f0-9]{64}$/),
+        ...(failures ? { failures } : {}),
+        ...(omittedFailures ? { omittedFailures } : {}),
         ...(name ? { name } : {}),
         ...(model ? { model } : {}),
         passed: value.passed,

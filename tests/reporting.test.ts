@@ -55,6 +55,27 @@ describe('minimal presentation projections', () => {
     expect(summary).not.toContain('c'.repeat(64));
     expect(text).not.toContain('evalFilePath');
   });
+  it('bounds grader lists, rejects extra evidence and shows candidate failures outside collapsed telemetry', () => {
+    const row = { stimulus: '<case>', grader: 'check', trials: [1, 3], omitted: 2, evidence: 'private' };
+    const source = report({ outcome: 'failed', executed: 5, passed: 0, failed: 1, groups: [{
+      identity: 'c'.repeat(64), passed: false, trials: 5, stimuliRun: 1, stimuliTotal: 1, skipped: 0,
+      failures: [row], omittedFailures: 4,
+    }] });
+    const text = structuredReport(source);
+    expect(text).not.toContain('private');
+    const parsed = parseStructuredReport(text, source);
+    const body = renderReport(parsed, { runUrl: 'run', baseline: { report: source } });
+    for (const markdown of [renderSummary(parsed), body.split('<details>')[0]!]) {
+      expect(markdown).toContain('&lt;case&gt;');
+      expect(markdown).toContain('check: trials 1, 3 (2 more trials omitted)');
+      expect(markdown).toContain('4 more grader rows omitted');
+    }
+    for (const bad of [{ evidence: 'private' }, { trials: [0] }, { trials: [3, 1] }, { grader: 'bad\nname' }]) {
+      const raw = JSON.parse(text);
+      Object.assign(raw.groups[0].failures[0], bad);
+      expect(() => parseStructuredReport(JSON.stringify(raw), source)).toThrow();
+    }
+  });
   it('renders shared report evidence links and keeps execution diagnostics collapsed', () => {
     const candidate = report({
       reportId: 'evals-run', outcome: 'passed', suite: 'smoke @team',

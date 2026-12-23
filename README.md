@@ -412,7 +412,7 @@ To shard one experiment, set `command: run` and `experiment-shard: i/n` in a
 matrix. Each shard uploads only its plan, its manifest and the per-variant
 results, bundled as one `shard.json` file in an `evals-experiment-shard`
 artifact. Shard results keep grades and
-metrics but drop model output, events, grader evidence and workspace paths. A
+metrics but drop model output, events, generated grader names, grader evidence and workspace paths. A
 shard produces no report and
 no verdict. A later `command: merge` job with the same `report-id` and experiment
 picks, for each index, the latest attempt up to the current one. It requires
@@ -505,9 +505,21 @@ A passing check doesn't guarantee the AI will get it right every time.
 Structured artifacts contain status, revision, suite, bounded native eval and
 model names, engine/dependency identities, counts, verdicts, optional
 score/turn/duration/token summaries, and hashed group identities.
-They exclude full source paths, prompts, model output and raw exception text.
-Names are Markdown-escaped in comments; do not store secrets in suite, eval, or
-model names. Comments show at most 100 groups (and up to 25 groups in quality
+For failed evals, job summaries and PR comments show **Failed graders** by
+eval, model and case, even with `upload-transcripts: false`. Each check lists
+its configured name (otherwise its type and position) and one-based trial
+numbers. Only explicit failures on failed trials appear. Advisory misses,
+low scores alone and missing grader details do not identify a failed check.
+Vally still decides the verdict and applies thresholds.
+
+The structured report keeps up to 50 case/grader rows and 20 trial numbers per
+row. Markdown may show fewer rows to fit the comment. Omitted counts appear
+alongside the results. Use the same Action version for `run` and `report`:
+older readers reject the extra fields.
+
+Reports exclude full source paths, prompts, grader evidence, model output and raw exception text.
+Names are Markdown-escaped in comments; do not store secrets in suite, eval,
+case, grader or model names. Comments show at most 100 groups (and up to 25 groups in quality
 and comparison tables) and link to the complete artifact.
 Raw JSONL above 64 MiB is refused rather than partially interpreted.
 
