@@ -54,7 +54,8 @@ Unit tests also cover explicit commands for users who choose isolated jobs.
 `tests/experiment.test.ts` qualifies `vally experiment run`, shards and
 `vally experiment merge` with the real CLI and mock executor, including
 tampered manifests, missing variants and shard-key mismatches. Experiment
-status always comes from native artifacts, never from the process exit code.
+verdicts come from native artifacts; a nonzero process exit still fails execution
+even when the native summary passes.
 Shard discovery is the one exception to same-attempt reuse. A rerun of failed
 jobs re-executes only the failed shards, so merge takes each index's latest
 attempt up to the current one. It requires one consistent total, every index,
