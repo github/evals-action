@@ -330,6 +330,26 @@ describe('native evidence projection', () => {
     expect(parseNativeEvidence(evidence().text, 'id', 1)).toMatchObject({ outcome: 'error', code: 'native-process-failed' });
     expect(JSON.stringify(parseNativeEvidence(evidence().text, 'id', 0))).not.toMatch(/private|prompt/);
   });
+  it('limits failed checks and repeated trials and skips unavailable or passing details', () => {
+    const { trial, summary } = evidence(false);
+    const details = Array.from({ length: 52 }, () => ({
+      graderType: 'check', name: 'private expected answer', passed: false, score: 0,
+    }));
+    const rows = Array.from({ length: 22 }, (_, trialIndex) => ({
+      ...trial, trialIndex, itemId: String(trialIndex), gradeResult: { ...trial.gradeResult, details },
+    }));
+    const result = parseNativeEvidence([...rows, summary].map(row => JSON.stringify(row)).join('\n'), 'id', 1);
+    const group = result.groups![0]!;
+    expect(group.failures).toHaveLength(50);
+    expect(group.omittedFailures).toBe(2);
+    expect(group.failures![0]).toEqual({ stimulus: 'case', grader: 'check (1)',
+      trials: Array.from({ length: 20 }, (_, i) => i + 1), omitted: 2 });
+    expect(group.failures!.map(row => row.grader)).toContain('check (2)');
+    expect(JSON.stringify(result)).not.toContain('private');
+    expect(parseNativeEvidence(evidence(false).text, 'id', 1).groups![0]).not.toHaveProperty('failures');
+    expect(parseNativeEvidence([rows[0], evidence().summary].map(row => JSON.stringify(row)).join('\n'), 'id', 0)
+      .groups![0]).not.toHaveProperty('failures');
+  });
   it('projects the real native trial eval name without leaking the eval file path', () => {
     const { trial, summary } = evidence();
     const result = parseNativeEvidence([
@@ -640,6 +660,11 @@ describe('real Vally CLI, built-in mock executor, no models', () => {
     const env = nativeEnvironment(inputs(), fixture.source, fixture.root, '');
     const failed = await runNative(inputs({ 'eval-paths': 'fail.eval.yaml' }), fixture.engine, fixture.project, fixture.output, env);
     expect(failed.result).toMatchObject({ outcome: 'failed', executed: 1, failed: 1 });
+    expect(failed.result.groups![0]!.failures).toEqual([
+      { stimulus: 'greeting', grader: 'check-greeting', trials: [1] },
+      { stimulus: 'greeting', grader: 'output-contains (1)', trials: [1] },
+    ]);
+    expect(JSON.stringify(failed.result)).not.toContain('intentionally-absent');
     const skipped = await runNative(inputs({ 'eval-paths': 'skipped.eval.yaml' }), fixture.engine, fixture.project, fixture.output, env);
     expect(skipped.result).toMatchObject({ outcome: 'not-run', executed: 0 });
   }, NATIVE_TEST_TIMEOUT_MS);

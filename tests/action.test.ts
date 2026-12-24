@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { runAction } from '../src/action.js';
-import type { NativeResult } from '../src/native.js';
+import { parseNativeEvidence, type NativeResult } from '../src/native.js';
 import { renderReport, renderRunDiagnostics, structuredReport, type Report } from '../src/reporting.js';
 import type { Inputs } from '../src/inputs.js';
 import { reportArtifactName, shardArtifactName } from '../src/artifacts.js';
@@ -230,6 +230,41 @@ it('writes the uploaded run report body and evidence link to the job summary', a
     renderReport(report!, { runUrl: 'https://github.com/o/r/actions/runs/100', artifactId: 123 }) +
       renderRunDiagnostics(report!),
   );
+});
+
+it('carries failed graders from run to report without uploading transcripts', async () => {
+  const trial = {
+    type: 'trial-result', runId: 'id', evalName: 'search', evalFilePath: 'search.yaml', model: 'small',
+    variant: 'default', stimulus: 'query | @team', status: 'success', trajectory: { id: 't', output: 'private output' },
+    gradeResult: { passed: false, score: 0, details: [
+      { configuredName: 'format', graderType: 'check', passed: false, score: 1, evidence: 'private evidence' },
+      { configuredName: 'low', passed: true, score: 0 },
+      { configuredName: 'optional', passed: false, mustPass: false, score: 0 },
+    ] },
+  };
+  const summary = { type: 'run-summary', runId: 'id', passed: false, hadExecutionErrors: false,
+    evals: [{ evalFilePath: 'search.yaml', variant: 'default', model: 'small', passed: false,
+      scoringApplied: true, threshold: 0.8, overallScore: 0.6, stimuliRun: 1, stimuliTotal: 1 }] };
+  mocks.result = parseNativeEvidence([
+    { ...trial, itemId: 'b', trialIndex: 1 },
+    { ...trial, itemId: 'a', trialIndex: 0, gradeResult: { ...trial.gradeResult,
+      details: [...trial.gradeResult.details, { configuredName: 'match', graderType: 'check', passed: false, score: 0 }] } }, summary,
+  ].map(row => JSON.stringify(row)).join('\n'), 'id', 1);
+  await runAction();
+  const [run] = await uploadedReports();
+  expect(run!.groups![0]).toMatchObject({ passed: false, threshold: 0.8, overallScore: 0.6 });
+  expect(JSON.stringify(run)).not.toMatch(/private|optional|"low"|trajectory|"evidence"/);
+  expect(mocks.upload).toHaveBeenCalledTimes(1);
+  discovery({ 123: run! });
+  await runAction();
+  const posted = mocks.post.mock.calls[0]![2];
+  expect(posted.outcome).toBe('failed');
+  expect(mocks.summaryRaw).toHaveBeenCalledTimes(2);
+  for (const body of [...mocks.summaryRaw.mock.calls.map(([text]) => text), renderReport(posted, { runUrl: 'run' })]) {
+    expect(body).toContain('search (small) / query \\| &#64;team');
+    expect(body).toContain('format: trials 1, 2');
+    expect(body).toContain('match: trial 1\n');
+  }
 });
 
 it('writes the combined all-mode report and both artifact links to the job summary', async () => {

@@ -9,3 +9,7 @@ stimuli:
       - type: output-contains
         config:
           substring: intentionally-absent
+      - type: output-contains
+        name: check-greeting
+        config:
+          substring: another-absent-value

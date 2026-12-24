@@ -4,7 +4,7 @@ import { open, readFile, stat } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import type { Inputs } from './inputs.js';
 import { inertEnvironment, object } from './policy.js';
-import type { Report, ReportTokens } from './reporting.js';
+import { maxFailureRows, maxFailureTrials, type Report, type ReportTokens } from './reporting.js';
 import { sha256, type EngineIdentity } from './tooling.js';
 
 export class NativeError extends Error {
@@ -195,6 +195,7 @@ function safeNonNegativeInteger(value: unknown): number | undefined {
 }
 
 interface BucketAccumulator {
+  failures: Map<string, { stimulus: string; grader: string; trials: Set<number> }>;
   trials: number;
   stimuli: Set<string>;
   skipped: number;
@@ -212,12 +213,39 @@ interface BucketAccumulator {
 
 function emptyBucket(): BucketAccumulator {
   return {
-    trials: 0, stimuli: new Set<string>(), skipped: 0,
+    trials: 0, stimuli: new Set<string>(), skipped: 0, failures: new Map(),
     turns: 0, turnTrials: 0,
     durationMs: 0, durationTrials: 0,
     totalTokens: 0, tokenTrials: 0,
     inputTokens: 0, outputTokens: 0, ioTokenTrials: 0,
   };
+}
+
+// Native display names can contain expected answers. Only use pipeline-stamped identifiers.
+export function graderIdentity(check: Record<string, unknown>) {
+  const graderType = typeof check.graderType === 'string' && /^[\w.-]{1,128}$/.test(check.graderType)
+    ? check.graderType : undefined;
+  const configuredName = typeof check.configuredName === 'string' && /^[a-z0-9][a-z0-9-]{0,59}$/.test(check.configuredName)
+    ? check.configuredName : undefined;
+  return { graderType, configuredName };
+}
+
+function collectFailures(bucket: BucketAccumulator, stimulus: string, index: unknown, total: unknown, details: unknown[]) {
+  // Vally omits the index on single runs.
+  const ordinal = index === undefined && (total === undefined || total === 1) ? 0 : safeNonNegativeInteger(index);
+  if (ordinal === undefined || ordinal >= Number.MAX_SAFE_INTEGER ||
+      (total !== undefined && ordinal >= (safeNonNegativeInteger(total) ?? 0)) ||
+      !stimulus.trim() || stimulus.length > 256 || /[\r\n]/.test(stimulus)) return;
+  for (const [position, detail] of details.entries()) {
+    const check = object(detail);
+    if (check.passed !== false || check.mustPass === false || check.status === 'error') continue;
+    const { graderType, configuredName } = graderIdentity(check);
+    const grader = configuredName ?? `${graderType ?? 'grader'} (${position + 1})`;
+    const id = JSON.stringify([stimulus, grader]);
+    const failure = bucket.failures.get(id) ?? { stimulus, grader, trials: new Set<number>() };
+    failure.trials.add(ordinal + 1);
+    bucket.failures.set(id, failure);
+  }
 }
 
 export function parseNativeEvidence(text: string, runId: string, exitCode: number | null): NativeResult {
@@ -310,6 +338,9 @@ export function parseNativeEvidence(text: string, runId: string, exitCode: numbe
             if (grade.status === 'error') executionErrors = true;
             if (grade.details !== undefined) {
               if (!Array.isArray(grade.details)) throw new Error('Invalid native grade details.');
+              if (grade === trial.gradeResult && !grade.passed && grade.status !== 'error') {
+                collectFailures(bucket, trial.stimulus, trial.trialIndex, trial.totalTrials, grade.details);
+              }
               for (const detail of grade.details) pending.push(detail);
             }
           }
@@ -322,6 +353,7 @@ export function parseNativeEvidence(text: string, runId: string, exitCode: numbe
   }
   const seen = new Set<string>();
   const groups: NonNullable<Report['groups']> = [];
+  let remaining = maxFailureRows;
   for (const raw of summary.evals) {
     let group: Record<string, unknown>;
     try { group = object(raw); } catch { throw new NativeError('invalid-native-eval-summary', 'evidence'); }
@@ -363,8 +395,17 @@ export function parseNativeEvidence(text: string, runId: string, exitCode: numbe
           total: bucket.totalTokens,
         }
       : undefined;
+    const failures = group.passed ? [] : [...bucket.failures.values()].sort((a, b) =>
+      a.stimulus.localeCompare(b.stimulus) || a.grader.localeCompare(b.grader));
+    const shown = failures.slice(0, remaining);
+    remaining -= shown.length;
     groups.push({
       identity: key,
+      ...(shown.length ? { failures: shown.map(({ stimulus, grader, trials }) => ({
+        stimulus, grader, trials: [...trials].sort((a, b) => a - b).slice(0, maxFailureTrials),
+        ...(trials.size > maxFailureTrials ? { omitted: trials.size - maxFailureTrials } : {}),
+      })) } : {}),
+      ...(failures.length > shown.length ? { omittedFailures: failures.length - shown.length } : {}),
       name,
       ...(model ? { model } : {}),
       passed: group.passed,
