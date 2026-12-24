@@ -299,16 +299,18 @@ function parseShardRecord(text: string): Record<string, unknown> {
   return shardObject(record);
 }
 
+function experimentIdentity(value: unknown) {
+  return pick(shardObject(value), ['name', 'runId', 'variant', 'baseline', 'evalFile', 'evalHash', 'configHash']);
+}
+
 function projectTrial(line: string): string {
   const record = parseShardRecord(line);
   const { trajectory, gradeResult } = record;
   const projected = pick(record, ['type', 'runId', 'evalName', 'variant', 'stimulus', 'shardKey',
     'model', 'trialIndex', 'totalTrials', 'status', 'durationMs']);
-  // Vally merges by shard key. The original item ID embeds an absolute checkout path.
+  // Keep both trial identifiers for native readers without the checkout path embedded in itemId.
   projected.itemId = record.shardKey;
-  if (record.experiment !== undefined) {
-    projected.experiment = pick(shardObject(record.experiment), ['name', 'runId', 'variant', 'baseline', 'evalFile', 'evalHash', 'configHash']);
-  }
+  if (record.experiment !== undefined) projected.experiment = experimentIdentity(record.experiment);
   if (record.error !== undefined) projected.error = 'redacted';
   if ('gradeResult' in record) projected.gradeResult = projectGrade(gradeResult);
   if (trajectory !== undefined && trajectory !== null) {
@@ -326,9 +328,9 @@ function projectTrial(line: string): string {
 function projectPlan(text: string): string {
   const plan = parseShardRecord(text);
   const projected = pick(plan, ['type', 'version', 'planDigest', 'vallyVersion']);
-  projected.snapshotHash = sha256(text);
   projected.diagnostics = [];
-  if (Array.isArray(plan.evals)) projected.evals = plan.evals.map((entry: unknown) => {
+  if (!Array.isArray(plan.evals)) throw new NativeError('native-experiment-plan-invalid', 'evidence');
+  projected.evals = plan.evals.map((entry: unknown) => {
     const item = shardObject(entry);
     const result = pick(item, ['evalName', 'evalFile', 'variant', 'model', 'plannedStimulusCount',
       'inputStimulusCount', 'plannedStimulusNames', 'runs', 'threshold']);
@@ -346,8 +348,12 @@ function projectPlan(text: string): string {
 
 function projectSummary(line: string): string {
   const record = parseShardRecord(line);
-  return JSON.stringify(pick(record, ['type', 'experiment', 'runId', 'variant', 'evalFile', 'evalHash',
-    'configHash', 'experimentFile', 'experimentHash', 'vallyVersion', 'timestamp']));
+  const projected = pick(record, ['type', 'runId', 'variant', 'evalFile', 'evalHash',
+    'configHash', 'experimentFile', 'experimentHash', 'vallyVersion', 'timestamp']);
+  if (record.experiment !== undefined) {
+    projected.experiment = typeof record.experiment === 'string' ? record.experiment : experimentIdentity(record.experiment);
+  }
+  return JSON.stringify(projected);
 }
 
 /**

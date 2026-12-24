@@ -93,7 +93,8 @@ vi.mock('../src/experiment.js', async (importOriginal) => ({
       status: 'error', error: 'private-tool', gradeResult: null, trajectory: null,
     }));
     await writeFile(join(shard, 'control', 'run-summary.jsonl'), JSON.stringify({
-      variant: 'control', resolvedDefaults: { prompt: 'private-default' }, resolvedEnvironment: { setup: 'private-command' },
+      variant: 'control', experiment: { name: 'smoke', settings: { prompt: 'private-nested' } },
+      resolvedDefaults: { prompt: 'private-default' }, resolvedEnvironment: { setup: 'private-command' },
     }));
     await writeFile(join(shard, 'control', 'raw-transcript.jsonl'), 'private');
     return {
@@ -1733,7 +1734,7 @@ it('uploads only allowlisted shard evidence and no report or verdict for an expe
   const bundle = JSON.parse(await readFile(files[0]!, 'utf8')) as { files: Record<string, string> };
   expect(JSON.stringify(bundle)).not.toContain('private');
   expect(JSON.parse(bundle.files['control/results.jsonl']!)).toMatchObject({ status: 'error', gradeResult: null, trajectory: null });
-  expect(JSON.parse(bundle.files['control/run-summary.jsonl']!)).toEqual({ variant: 'control' });
+  expect(JSON.parse(bundle.files['control/run-summary.jsonl']!)).toEqual({ variant: 'control', experiment: { name: 'smoke' } });
   expect(Object.keys(bundle.files).sort()).toEqual([
     'control/results.jsonl', 'control/run-summary.jsonl', 'plan-snapshot.json', 'shard-manifest.json',
   ]);

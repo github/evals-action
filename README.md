@@ -413,11 +413,13 @@ matrix. Each shard uploads only its plan, its manifest and the per-variant
 results, bundled as one `shard.json` file in an `evals-experiment-shard`
 artifact. Shard results keep grades and
 metrics but drop model and tool output, events, generated grader names and labels,
-grader evidence and workspace paths. The staged plan keeps grader types and a
-snapshot hash for merge checks. Grader settings, resolved defaults and environment
-values stay out of the shard artifact. A
-shard produces no report and
-no verdict. A later `command: merge` job with the same `report-id` and experiment
+grader evidence and workspace paths. The staged plan keeps grader types and
+Vally's plan digest. Grader settings, resolved defaults and environment values
+stay out of the shard artifact. A shard produces no report or verdict.
+
+Use the same Action version for all shards and the merge job. **Rerun every
+shard when upgrading** because Vally can reject mixed plan snapshots.
+With the same version, a later `command: merge` job with the same `report-id` and experiment
 picks, for each index, the latest attempt up to the current one. It requires
 every index from 1 to n, then merges and checks the verdict, and uploads the run
 artifact that `command: report` comments on. Shard run IDs are stable across

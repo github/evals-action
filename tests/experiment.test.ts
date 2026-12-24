@@ -17,13 +17,19 @@ const inputs = (overrides: Record<string, string> = {}) => parseInputs((key) => 
   command: 'run', 'working-directory': '.', ...overrides,
 })[key] ?? '');
 
-async function fixture() {
+async function workspace() {
   const root = await mkdtemp(join(tmpdir(), 'evals experiment '));
   directories.push(root);
   const project = join(root, 'project with spaces');
   const output = join(root, 'native output');
-  await cp(resolve('tests', 'fixtures'), project, { recursive: true });
+  await mkdir(project);
   await mkdir(output);
+  return { root, project, output };
+}
+
+async function fixture() {
+  const { root, project, output } = await workspace();
+  await cp(resolve('tests', 'fixtures'), project, { recursive: true });
   const manifest = createRequire(import.meta.url).resolve('@microsoft/vally-cli/package.json');
   const { version } = JSON.parse(await readFile(manifest, 'utf8')) as { version: string };
   const entry = join(dirname(manifest), 'dist', 'index.js');
@@ -64,7 +70,75 @@ describe('experiment run ids', () => {
   });
 });
 
+describe('shard projection', () => {
+  it.each(['{', 'null', '{}', '{"evals":[{}]}', '{"evals":[{"stimuli":[{}]}]}'])('rejects malformed plans: %s', async text => {
+    const { project, output } = await workspace();
+    await writeFile(join(project, 'plan-snapshot.json'), text);
+    await expect(stageShard(project, output)).rejects.toThrow(/native-experiment-(plan-invalid|results-malformed)/);
+  });
+
+  it('keeps native identity and thresholds without fingerprinting omitted plan content', async () => {
+    const { project, output } = await workspace();
+    await writeFile(join(project, 'shard-manifest.json'), '{}');
+    const plan = { planDigest: 'native', evals: [{ threshold: 0.75, stimuli: [] }], diagnostics: [] };
+    for (const value of ['one', 'two']) {
+      await writeFile(join(project, 'plan-snapshot.json'), JSON.stringify({ ...plan, diagnostics: [{ message: value }] }));
+      const staged = join(output, value);
+      await stageShard(project, staged);
+      expect(JSON.parse(await readFile(join(staged, 'plan-snapshot.json'), 'utf8'))).toEqual(plan);
+    }
+  });
+
+  it.each(['results.jsonl', 'run-summary.jsonl'])('rejects a non-object record in %s', async file => {
+    const { project, output } = await workspace();
+    await writeFile(join(project, 'plan-snapshot.json'), '{"evals":[]}');
+    await writeFile(join(project, 'shard-manifest.json'), '{}');
+    const variant = join(project, 'control');
+    await mkdir(variant);
+    await writeFile(join(variant, 'results.jsonl'), '');
+    await writeFile(join(variant, 'run-summary.jsonl'), '');
+    await writeFile(join(variant, file), '["private"]');
+    await expect(stageShard(project, output)).rejects.toThrow('native-experiment-results-malformed');
+  });
+});
+
 describe('real Vally experiments, built-in mock executor, no models', () => {
+  it.each([
+    ['ungraded', 'passed'], ['skipped', 'not-run'], ['grader-error', 'error'], ['advisory', 'passed'],
+  ])('preserves %s outcomes across staging and native merge', async (kind, outcome) => {
+    const { project, output, engine, env } = await fixture();
+    const experiments = 'passing.experiment.yml';
+    const target = join(project, 'pass.eval.yaml');
+    if (kind === 'advisory') {
+      const source = await readFile(join(project, 'fail.eval.yaml'), 'utf8');
+      await writeFile(target, source.replace('intentionally-absent', 'hello').replace('name: check-greeting', 'must_pass: false'));
+    } else await cp(join(project, `${kind}.eval.yaml`), target);
+    const direct = await runExperiments(inputs({ experiments }), engine, project, output, env);
+    expect(direct.result.outcome).toBe(outcome);
+    const runId = experimentRunId('owner/repo', 1, 'experiments', experiments, noSkills);
+    const shard = await runExperiments(inputs({ experiments, 'experiment-shard': '1/1' }), engine, project, output, env,
+      { index: 1, total: 1, runId });
+    if (kind === 'grader-error') {
+      expect(shard.result).toMatchObject({ outcome: 'error', code: 'native-process-failed' });
+      expect(shard.shard).toBeUndefined();
+      return;
+    }
+    const staged = join(output, 'staged');
+    await stageShard(shard.shard!.directory, staged);
+    const merged = await mergeExperiment(engine, project, output, env, experiments, runId, [staged]);
+    if (kind === 'skipped') {
+      // Vally 0.22 omits skipped stimuli from planned keys but includes them in the shard.
+      const raw = await mergeExperiment(engine, project, output, env, experiments, runId, [shard.shard!.directory]);
+      expect(shard.result).toMatchObject({ outcome: 'not-run', executed: 0 });
+      expect(raw.result.outcome).toBe('error');
+      expect(merged.result).toMatchObject({ outcome: 'error', code: raw.result.code });
+      return;
+    }
+    expect(merged.result).toMatchObject({ outcome, code: direct.result.code, executed: direct.result.executed });
+    expect(merged.result.groups?.map(({ passed, skipped, trials }) => ({ passed, skipped, trials })))
+      .toEqual(direct.result.groups?.map(({ passed, skipped, trials }) => ({ passed, skipped, trials })));
+  }, TIMEOUT_MS);
+
   it('reports a passing unsharded experiment per variant from native artifacts', async () => {
     const { project, output, engine, env } = await fixture();
     const actual = await runExperiments(inputs({ experiments: 'passing.experiment.yml', workers: '2' }), engine, project, output, env);
