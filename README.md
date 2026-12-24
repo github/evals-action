@@ -412,7 +412,10 @@ To shard one experiment, set `command: run` and `experiment-shard: i/n` in a
 matrix. Each shard uploads only its plan, its manifest and the per-variant
 results, bundled as one `shard.json` file in an `evals-experiment-shard`
 artifact. Shard results keep grades and
-metrics but drop model output, events, generated grader names, grader evidence and workspace paths. A
+metrics but drop model and tool output, events, generated grader names and labels,
+grader evidence and workspace paths. The staged plan keeps grader types and a
+snapshot hash for merge checks. Grader settings, resolved defaults and environment
+values stay out of the shard artifact. A
 shard produces no report and
 no verdict. A later `command: merge` job with the same `report-id` and experiment
 picks, for each index, the latest attempt up to the current one. It requires
@@ -517,7 +520,8 @@ row. Markdown may show fewer rows to fit the comment. Omitted counts appear
 alongside the results. Use the same Action version for `run` and `report`:
 older readers reject the extra fields.
 
-Reports exclude full source paths, prompts, grader evidence, model output and raw exception text.
+Reports exclude full source paths, prompts, generated labels, grader evidence,
+model and tool output, and raw exception text. They do not infer failure reasons from grader text.
 Names are Markdown-escaped in comments; do not store secrets in suite, eval,
 case, grader or model names. Comments show at most 100 groups (and up to 25 groups in quality
 and comparison tables) and link to the complete artifact.

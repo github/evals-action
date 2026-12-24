@@ -91,10 +91,30 @@ describe('real Vally experiments, built-in mock executor, no models', () => {
         engine, project, output, env, { index, total: 2, runId });
       expect(shard.result).toMatchObject({ outcome: 'not-run', completeness: 'partial', code: 'native-experiment-shard-complete' });
       expect(shard.shard?.trials).toBe(shard.result.executed);
+      for (const variant of ['control', 'treatment']) {
+        const path = join(shard.shard!.directory, variant, 'results.jsonl');
+        const rows = (await readFile(path, 'utf8')).split('\n').filter(Boolean).map(line => {
+          const row = JSON.parse(line) as {
+            trajectory: { stimulus: { prompt: string }; output: string; events: { result: string }[] };
+            gradeResult: { details: Record<string, unknown>[] };
+          };
+          row.trajectory.stimulus.prompt = 'private-prompt';
+          row.trajectory.output = 'private-model';
+          row.trajectory.events = [{ result: 'private-tool' }];
+          Object.assign(row.gradeResult.details[0]!, {
+            name: 'private-generated', label: 'private-label', evidence: 'private-evidence',
+          });
+          return JSON.stringify(row);
+        });
+        await writeFile(path, rows.join('\n'));
+      }
       const destination = join(output, `staged-${index}`);
       const stagedFiles = await stageShard(shard.shard!.directory, destination);
       const unpacked = join(output, `unpacked-${index}`);
-      await unpackShard(await readFile(await packShard(destination, stagedFiles), 'utf8'), unpacked);
+      const bundle = await readFile(await packShard(destination, stagedFiles), 'utf8');
+      expect(bundle).not.toMatch(/private-|intentionally-absent|another-absent-value/);
+      expect(bundle).not.toContain('project with spaces');
+      await unpackShard(bundle, unpacked);
       expect(await files(unpacked)).toEqual([
         'control/results.jsonl', 'control/run-summary.jsonl', 'plan-snapshot.json', 'shard-manifest.json',
         'treatment/results.jsonl', 'treatment/run-summary.jsonl',
@@ -106,13 +126,13 @@ describe('real Vally experiments, built-in mock executor, no models', () => {
           expect(record).not.toHaveProperty('workspacePath');
           if (record.trajectory) expect(record.trajectory.output).toBe('');
           if (record.gradeResult?.evidence !== undefined) expect(record.gradeResult.evidence).toBe('');
-          expect(JSON.stringify(record)).not.toContain('intentionally-absent');
         }
       }
       staged.push(unpacked);
     }
     const merged = await mergeExperiment(engine, project, output, env, 'mixed.experiment.yaml', runId, staged);
     expect(merged.result).toMatchObject({ outcome: 'failed', code: 'native-verdict-failed', executed: 6, passed: 2, failed: 2 });
+    expect(JSON.stringify(merged.result)).not.toMatch(/private-|intentionally-absent|another-absent-value/);
     expect(merged.result.groups?.flatMap(group => group.failures ?? []).filter(row => row.grader === 'check-greeting'))
       .toEqual([{ stimulus: 'greeting', grader: 'check-greeting', trials: [1] },
         { stimulus: 'greeting', grader: 'check-greeting', trials: [1, 2] }]);
