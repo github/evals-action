@@ -67,7 +67,7 @@ never choose the newest match or reuse a prior attempt. Preserve explicit
 ID/digest pairs as a discovery-free path. Discovery tests use synthetic
 artifact listings; do not require live tokens or model execution.
 
-Commit `dist/index.cjs` and its generated license notices. This is an intentional
+Committing generated Action distribution files is an intentional
 JavaScript Action distribution exception: consumers execute committed `dist`
 without installing this repository. `pnpm check:dist` compares build bytes with
 the checked-in bundle. Never hand-edit generated files. Update the source,
