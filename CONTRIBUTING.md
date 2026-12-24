@@ -54,7 +54,8 @@ Unit tests also cover explicit commands for users who choose isolated jobs.
 `tests/experiment.test.ts` qualifies `vally experiment run`, shards and
 `vally experiment merge` with the real CLI and mock executor, including
 tampered manifests, missing variants and shard-key mismatches. Experiment
-status always comes from native artifacts, never from the process exit code.
+verdicts come from native artifacts; a nonzero process exit still fails execution
+even when the native summary passes.
 Shard discovery is the one exception to same-attempt reuse. A rerun of failed
 jobs re-executes only the failed shards, so merge takes each index's latest
 attempt up to the current one. It requires one consistent total, every index,
@@ -66,7 +67,7 @@ never choose the newest match or reuse a prior attempt. Preserve explicit
 ID/digest pairs as a discovery-free path. Discovery tests use synthetic
 artifact listings; do not require live tokens or model execution.
 
-Commit `dist/index.cjs` and its generated license notices. This is an intentional
+Committing generated Action distribution files is an intentional
 JavaScript Action distribution exception: consumers execute committed `dist`
 without installing this repository. `pnpm check:dist` compares build bytes with
 the checked-in bundle. Never hand-edit generated files. Update the source,
@@ -121,9 +122,10 @@ The [`Release` workflow](.github/workflows/release.yml) publishes the current
   when `src/`, `dist/` or `action.yml` changed since the newest version tag, and
   skip docs-, test- or workflow-only changes. A commit since that tag with a
   `type!:` subject or `BREAKING CHANGE:` footer fails the run instead of being
-  released as a patch. If the newest version tag is not in `main`'s history,
-  automatic runs fail; dispatch a manual release from `main` to supersede it
-  instead of moving the published tag. `AUTO_RELEASE_PRERELEASE` (default
+  released as a patch. If the newest version tag contains the `main` head,
+  automatic runs skip; if it has diverged from `main`, they fail, so dispatch a
+  manual release from `main` to supersede it without moving the published tag.
+  `AUTO_RELEASE_PRERELEASE` (default
   `true`) selects the prerelease setting. Set `AUTO_RELEASE` to anything else
   to stop unattended releases.
 - **Manual releases** use `workflow_dispatch` from `main` with `bump`
