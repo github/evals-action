@@ -13,7 +13,7 @@ import { experimentRunId } from '../src/experiment.js';
 const mocks = vi.hoisted(() => ({
   inputs: {} as Record<string, string>,
   inputReads: {} as Record<string, string>,
-  setSecret: vi.fn(), setFailed: vi.fn(), warning: vi.fn(), setOutput: vi.fn(),
+  setSecret: vi.fn(), setFailed: vi.fn(), info: vi.fn(), warning: vi.fn(), setOutput: vi.fn(),
   summaryRaw: vi.fn(), summaryWrite: vi.fn(async () => {}),
   upload: vi.fn<(name: string, files: string[], directory: string, options: { retentionDays: number }) => Promise<{ id: number; digest: string }>>(
     async () => ({ id: 123, digest: 'd'.repeat(64) })),
@@ -33,7 +33,7 @@ vi.mock('@actions/core', () => ({
     mocks.inputReads[key] = result;
     return result;
   },
-  info: vi.fn(),
+  info: mocks.info,
   setSecret: mocks.setSecret, setFailed: mocks.setFailed, warning: mocks.warning, setOutput: mocks.setOutput,
   summary: { addRaw: (value: string) => { mocks.summaryRaw(value); return { write: mocks.summaryWrite }; } },
 }));
@@ -82,9 +82,20 @@ vi.mock('../src/experiment.js', async (importOriginal) => ({
     if (!(args[5] as { index: number } | undefined)) return { result: mocks.result, files: [] };
     const shard = join(directory, 'native-shard');
     await mkdir(join(shard, 'control'), { recursive: true });
-    for (const file of ['plan-snapshot.json', 'shard-manifest.json', 'control/results.jsonl', 'control/run-summary.jsonl']) {
-      await writeFile(join(shard, file), '{}');
-    }
+    await writeFile(join(shard, 'shard-manifest.json'), '{}');
+    await writeFile(join(shard, 'plan-snapshot.json'), JSON.stringify({
+      diagnostics: [{ message: 'private-diagnostic' }],
+      evals: [{ environment: { env: { KEY: 'private-env' } }, stimuli: [
+        { name: 'query', graders: [{ type: 'check', config: { prompt: 'private-prompt' } }] },
+      ] }],
+    }));
+    await writeFile(join(shard, 'control', 'results.jsonl'), JSON.stringify({
+      status: 'error', error: 'private-tool', gradeResult: null, trajectory: null,
+    }));
+    await writeFile(join(shard, 'control', 'run-summary.jsonl'), JSON.stringify({
+      variant: 'control', experiment: { name: 'smoke', settings: { prompt: 'private-nested' } },
+      resolvedDefaults: { prompt: 'private-default' }, resolvedEnvironment: { setup: 'private-command' },
+    }));
     await writeFile(join(shard, 'control', 'raw-transcript.jsonl'), 'private');
     return {
       result: { outcome: 'not-run', completeness: 'partial', category: 'none', code: 'native-experiment-shard-complete', executed: 2 },
@@ -232,14 +243,30 @@ it('writes the uploaded run report body and evidence link to the job summary', a
   );
 });
 
-it('carries failed graders from run to report without uploading transcripts', async () => {
+it.each(['run', 'merge'])('keeps private trial content out of %s and report with transcripts disabled', async (command) => {
+  if (command === 'merge') {
+    mocks.inputs = { command, 'working-directory': '.', experiments: 'a.experiment.yaml', 'github-token': 'automatic' };
+    mocks.fetch.mockImplementation(async () => Response.json({ artifacts: [{
+      id: 11, name: shardArtifactName('evals', 1, 1, 1, 'ABC123'),
+      digest: `sha256:${'1'.repeat(64)}`, expired: false, workflow_run: { id: 100 },
+    }] }));
+    mocks.download.mockImplementationOnce(async (_id: number, options: { path: string }) => {
+      const bundle = JSON.stringify({ schemaVersion: 1, files: { 'plan-snapshot.json': '{}' } });
+      await writeFile(join(options.path, 'shard.zip'), zipReport(bundle, 'shard.json'));
+      return { downloadPath: options.path, digestMismatch: false };
+    });
+  }
+  mocks.inputs['upload-transcripts'] = 'false';
   const trial = {
     type: 'trial-result', runId: 'id', evalName: 'search', evalFilePath: 'search.yaml', model: 'small',
-    variant: 'default', stimulus: 'query | @team', status: 'success', trajectory: { id: 't', output: 'private output' },
+    variant: 'default', stimulus: 'query | @team', status: 'success',
+    trajectory: { id: 't', output: 'private-model', events: [{ content: 'private-prompt' }, { result: 'private-tool' }] },
     gradeResult: { passed: false, score: 0, details: [
-      { configuredName: 'format', graderType: 'check', passed: false, score: 1, evidence: 'private evidence' },
+      { configuredName: 'format', graderType: 'check', passed: false, score: 1, evidence: 'private-evidence' },
       { configuredName: 'low', passed: true, score: 0 },
       { configuredName: 'optional', passed: false, mustPass: false, score: 0 },
+      { name: 'private-generated', label: 'private-label', graderType: 'check', passed: false, score: 0,
+        metadata: { reasonCode: 'private-reason' } },
     ] },
   };
   const summary = { type: 'run-summary', runId: 'id', passed: false, hadExecutionErrors: false,
@@ -251,18 +278,24 @@ it('carries failed graders from run to report without uploading transcripts', as
       details: [...trial.gradeResult.details, { configuredName: 'match', graderType: 'check', passed: false, score: 0 }] } }, summary,
   ].map(row => JSON.stringify(row)).join('\n'), 'id', 1);
   await runAction();
+  expect(mocks.experimentMerge).toHaveBeenCalledTimes(command === 'merge' ? 1 : 0);
   const [run] = await uploadedReports();
   expect(run!.groups![0]).toMatchObject({ passed: false, threshold: 0.8, overallScore: 0.6 });
+  expect(run!.groups![0]!.failures).toContainEqual({ stimulus: 'query | @team', grader: 'check (4)', trials: [1, 2] });
   expect(JSON.stringify(run)).not.toMatch(/private|optional|"low"|trajectory|"evidence"/);
   expect(mocks.upload).toHaveBeenCalledTimes(1);
   discovery({ 123: run! });
   await runAction();
   const posted = mocks.post.mock.calls[0]![2];
   expect(posted.outcome).toBe('failed');
+  for (const sink of [mocks.info, mocks.warning, mocks.setFailed, mocks.setOutput, mocks.post]) {
+    expect(JSON.stringify(sink.mock.calls)).not.toContain('private-');
+  }
   expect(mocks.summaryRaw).toHaveBeenCalledTimes(2);
   for (const body of [...mocks.summaryRaw.mock.calls.map(([text]) => text), renderReport(posted, { runUrl: 'run' })]) {
     expect(body).toContain('search (small) / query \\| &#64;team');
     expect(body).toContain('format: trials 1, 2');
+    expect(body).not.toContain('private-');
     expect(body).toContain('match: trial 1\n');
   }
 });
@@ -1699,6 +1732,9 @@ it('uploads only allowlisted shard evidence and no report or verdict for an expe
   expect(name).toMatch(/^evals-experiment-shard\.experiments\.1\.1-of-2\.[A-Za-z0-9_-]{6}$/);
   expect(files.map((file) => file.slice(directory.length + 1))).toEqual(['shard.json']);
   const bundle = JSON.parse(await readFile(files[0]!, 'utf8')) as { files: Record<string, string> };
+  expect(JSON.stringify(bundle)).not.toContain('private');
+  expect(JSON.parse(bundle.files['control/results.jsonl']!)).toMatchObject({ status: 'error', gradeResult: null, trajectory: null });
+  expect(JSON.parse(bundle.files['control/run-summary.jsonl']!)).toEqual({ variant: 'control', experiment: { name: 'smoke' } });
   expect(Object.keys(bundle.files).sort()).toEqual([
     'control/results.jsonl', 'control/run-summary.jsonl', 'plan-snapshot.json', 'shard-manifest.json',
   ]);
