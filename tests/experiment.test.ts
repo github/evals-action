@@ -80,12 +80,16 @@ describe('shard projection', () => {
   it('keeps native identity and thresholds without fingerprinting omitted plan content', async () => {
     const { project, output } = await workspace();
     await writeFile(join(project, 'shard-manifest.json'), '{}');
-    const plan = { planDigest: 'native', evals: [{ threshold: 0.75, stimuli: [] }], diagnostics: [] };
+    const evaluation = { threshold: 0.75, stimuli: [] };
     for (const value of ['one', 'two']) {
-      await writeFile(join(project, 'plan-snapshot.json'), JSON.stringify({ ...plan, diagnostics: [{ message: value }] }));
+      await writeFile(join(project, 'plan-snapshot.json'), JSON.stringify({
+        planDigest: 'native', evals: [{ ...evaluation, failure: `private-failure-${value}` }], diagnostics: [{ message: value }],
+      }));
       const staged = join(output, value);
       await stageShard(project, staged);
-      expect(JSON.parse(await readFile(join(staged, 'plan-snapshot.json'), 'utf8'))).toEqual(plan);
+      expect(JSON.parse(await readFile(join(staged, 'plan-snapshot.json'), 'utf8'))).toEqual({
+        planDigest: 'native', evals: [{ ...evaluation, failure: 'redacted' }], diagnostics: [],
+      });
     }
   });
 
@@ -188,6 +192,7 @@ describe('real Vally experiments, built-in mock executor, no models', () => {
       const bundle = await readFile(await packShard(destination, stagedFiles), 'utf8');
       expect(bundle).not.toMatch(/private-|intentionally-absent|another-absent-value/);
       expect(bundle).not.toContain('project with spaces');
+      expect(bundle).not.toContain('evals experiment ');
       await unpackShard(bundle, unpacked);
       expect(await files(unpacked)).toEqual([
         'control/results.jsonl', 'control/run-summary.jsonl', 'plan-snapshot.json', 'shard-manifest.json',

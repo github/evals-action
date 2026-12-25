@@ -417,9 +417,12 @@ grader evidence and workspace paths. The staged plan keeps grader types and
 Vally's plan digest. Grader settings, resolved defaults and environment values
 stay out of the shard artifact. A shard produces no report or verdict.
 
-Use the same Action version for all shards and the merge job. **Rerun every
-shard when upgrading** because Vally can reject mixed plan snapshots.
-With the same version, a later `command: merge` job with the same `report-id` and experiment
+Pin the same Action commit and the same exact `vally-version` in every shard
+and the merge job. Each job resolves `latest` independently. **Rerun every
+shard when either version changes** because Vally can reject mixed plan snapshots.
+Replace both `@v0` references below with the same commit SHA before running.
+
+With both versions unchanged, a `command: merge` job with the same `report-id` and experiment
 picks, for each index, the latest attempt up to the current one. It requires
 every index from 1 to n, then merges and checks the verdict, and uploads the run
 artifact that `command: report` comments on. Shard run IDs are stable across
@@ -438,6 +441,7 @@ jobs:
           command: run
           working-directory: .
           experiments: evals/model.experiment.yaml
+          vally-version: '0.22.0'
           experiment-shard: ${{ matrix.shard }}
           report-id: experiments
   merge:
@@ -450,6 +454,7 @@ jobs:
           command: merge
           working-directory: .
           experiments: evals/model.experiment.yaml
+          vally-version: '0.22.0'
           report-id: experiments
 ```
 
