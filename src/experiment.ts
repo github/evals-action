@@ -265,9 +265,14 @@ export async function mergeExperiment(
 }
 
 const gradeKeys = [
-  'kind', 'passed', 'score', 'status', 'mustPass', 'timestamp', 'weight', 'threshold', 'label', 'stimulusName', 'trajectoryId',
+  'kind', 'passed', 'score', 'status', 'mustPass', 'timestamp', 'weight', 'threshold', 'stimulusName', 'trajectoryId',
 ] as const;
 const metadataKeys = ['model', 'executor', 'startedAt', 'completedAt'] as const;
+
+function shardObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new NativeError('native-experiment-results-malformed', 'evidence');
+  return value as Record<string, unknown>;
+}
 
 function pick(source: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
   const picked: Record<string, unknown> = {};
@@ -277,8 +282,8 @@ function pick(source: Record<string, unknown>, keys: readonly string[]): Record<
 
 // Keeps only the structural grade fields Vally's merge verdict reads; free-form evidence and grader metadata are dropped.
 function projectGrade(grade: unknown): unknown {
-  if (!grade || typeof grade !== 'object' || Array.isArray(grade)) return grade;
-  const source = grade as Record<string, unknown>;
+  if (grade === null) return null;
+  const source = shardObject(grade);
   const { configuredName, graderType } = graderIdentity(source);
   const projected: Record<string, unknown> = {
     ...pick(source, gradeKeys), configuredName, graderType, name: configuredName ?? graderType ?? 'grade',
@@ -288,21 +293,66 @@ function projectGrade(grade: unknown): unknown {
   return projected;
 }
 
-// Drops trial content (model output, events, prompts, workspace paths) while keeping what `vally experiment merge` needs.
+function parseShardRecord(text: string): Record<string, unknown> {
+  let record: unknown;
+  try { record = JSON.parse(text); } catch { throw new NativeError('native-experiment-results-malformed', 'evidence'); }
+  return shardObject(record);
+}
+
+function experimentIdentity(value: unknown) {
+  return pick(shardObject(value), ['name', 'runId', 'variant', 'baseline', 'evalFile', 'evalHash', 'configHash']);
+}
+
 function projectTrial(line: string): string {
-  let record: Record<string, unknown>;
-  try { record = JSON.parse(line) as Record<string, unknown>; } catch { throw new NativeError('native-experiment-results-malformed', 'evidence'); }
-  if (!record || typeof record !== 'object' || Array.isArray(record)) throw new NativeError('native-experiment-results-malformed', 'evidence');
-  const { workspacePath: _workspace, trajectory, gradeResult, ...rest } = record;
-  const projected: Record<string, unknown> = { ...rest };
+  const record = parseShardRecord(line);
+  const { trajectory, gradeResult } = record;
+  const projected = pick(record, ['type', 'runId', 'evalName', 'variant', 'stimulus', 'shardKey',
+    'model', 'trialIndex', 'totalTrials', 'status', 'durationMs']);
+  // Keep both trial identifiers for native readers without the checkout path embedded in itemId.
+  projected.itemId = record.shardKey;
+  if (record.experiment !== undefined) projected.experiment = experimentIdentity(record.experiment);
+  if (record.error !== undefined) projected.error = 'redacted';
   if ('gradeResult' in record) projected.gradeResult = projectGrade(gradeResult);
-  if (trajectory && typeof trajectory === 'object' && !Array.isArray(trajectory)) {
-    const source = trajectory as Record<string, unknown>;
+  if (trajectory !== undefined && trajectory !== null) {
+    const source = shardObject(trajectory);
     const metadata = source.metadata && typeof source.metadata === 'object' ? source.metadata as Record<string, unknown> : {};
     projected.trajectory = {
       ...pick(source, ['id', 'metrics', 'endReason']), output: '', events: [], metadata: pick(metadata, metadataKeys),
     };
   } else if ('trajectory' in record) projected.trajectory = trajectory;
+  return JSON.stringify(projected);
+}
+
+// Vally checks snapshot equality across shards and uses grader presence for scoring.
+// Preserve both without publishing grader configs, environments or diagnostic text.
+function projectPlan(text: string): string {
+  const plan = parseShardRecord(text);
+  const projected = pick(plan, ['type', 'version', 'planDigest', 'vallyVersion']);
+  projected.diagnostics = [];
+  if (!Array.isArray(plan.evals)) throw new NativeError('native-experiment-plan-invalid', 'evidence');
+  projected.evals = plan.evals.map((entry: unknown) => {
+    const item = shardObject(entry);
+    const result = pick(item, ['evalName', 'evalFile', 'variant', 'model', 'plannedStimulusCount',
+      'inputStimulusCount', 'plannedStimulusNames', 'runs', 'threshold']);
+    if (item.failure) result.failure = 'redacted';
+    if (!Array.isArray(item.stimuli)) throw new NativeError('native-experiment-plan-invalid', 'evidence');
+    result.stimuli = item.stimuli.map((value: unknown) => {
+      const { name, graders } = shardObject(value);
+      if (!Array.isArray(graders)) throw new NativeError('native-experiment-plan-invalid', 'evidence');
+      return { name, graders: graders.map((grader: unknown) => pick(shardObject(grader), ['type'])) };
+    });
+    return result;
+  });
+  return JSON.stringify(projected);
+}
+
+function projectSummary(line: string): string {
+  const record = parseShardRecord(line);
+  const projected = pick(record, ['type', 'runId', 'variant', 'evalFile', 'evalHash',
+    'configHash', 'experimentFile', 'experimentHash', 'vallyVersion', 'timestamp']);
+  if (record.experiment !== undefined) {
+    projected.experiment = typeof record.experiment === 'string' ? record.experiment : experimentIdentity(record.experiment);
+  }
   return JSON.stringify(projected);
 }
 
@@ -322,7 +372,11 @@ export async function stageShard(shard: string, destination: string): Promise<st
     files.push(to);
   };
   await mkdir(destination, { recursive: true });
-  await copy(join(shard, 'plan-snapshot.json'), join(destination, 'plan-snapshot.json'));
+  const plan = join(shard, 'plan-snapshot.json');
+  await source(plan);
+  const snapshot = join(destination, 'plan-snapshot.json');
+  await writeFile(snapshot, projectPlan(await readFile(plan, 'utf8')), { flag: 'wx' });
+  files.push(snapshot);
   await copy(join(shard, 'shard-manifest.json'), join(destination, 'shard-manifest.json'));
   for (const entry of await readdir(shard, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
@@ -330,13 +384,14 @@ export async function stageShard(shard: string, destination: string): Promise<st
     const names = new Set(await readdir(variant));
     if (!names.has('results.jsonl') || !names.has('run-summary.jsonl')) continue;
     await mkdir(join(destination, entry.name));
-    const results = join(variant, 'results.jsonl');
-    await source(results);
-    const lines = (await readFile(results, 'utf8')).split(/\r?\n/).filter((line) => line.trim());
-    const staged = join(destination, entry.name, 'results.jsonl');
-    await writeFile(staged, lines.map(projectTrial).join('\n') + (lines.length ? '\n' : ''), { flag: 'wx' });
-    files.push(staged);
-    await copy(join(variant, 'run-summary.jsonl'), join(destination, entry.name, 'run-summary.jsonl'));
+    for (const [file, project] of [['results.jsonl', projectTrial], ['run-summary.jsonl', projectSummary]] as const) {
+      const path = join(variant, file);
+      await source(path);
+      const lines = (await readFile(path, 'utf8')).split(/\r?\n/).filter((line) => line.trim());
+      const staged = join(destination, entry.name, file);
+      await writeFile(staged, lines.map(project).join('\n') + (lines.length ? '\n' : ''), { flag: 'wx' });
+      files.push(staged);
+    }
   }
   return files;
 }
